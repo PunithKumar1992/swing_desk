@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -26,7 +27,9 @@ def test_buy_stop_waits_then_hits_both_targets():
     r = paper.simulate(bars([(98, 99, 97, 98), (99, 101, 98.5, 100.5), (104, 109, 103, 108), (110, 116, 109, 115)]), PLAN)
     assert r["status"] == "CLOSED" and r["entry"] == 100 and r["entry_date"] == "2026-01-06"
     assert r["t1_hit"] == 1 and r["exit_reason"] == "Target 2" and r["exit"] == (5 * 107.5 + 5 * 115) / 10
-    assert 2.1 < r["r_multiple"] < 2.25  # (111.25 - 100 - 0.25 cost) / 5
+    from swingdesk.engines.costs import per_share
+    assert r["r_multiple"] == pytest.approx((111.25 - 100 - per_share(100, 111.25, 10)) / 5, abs=1e-3)
+    assert r["r_multiple"] < 2.25 - 0.3  # a ₹1,000 position: the flat DP charge alone costs ~1.9%
 
 
 def test_stop_checked_before_target_on_same_bar():

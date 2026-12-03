@@ -32,6 +32,7 @@ def render() -> None:
         return
     d = pd.Timestamp(rg["date"])
     from ui import v2 as ui_v2
+    ui_v2.today_line(rg)
     ui_v2.gate_panel()
     br = data.q("SELECT * FROM market_breadth WHERE date = ?", d)
     b = br.iloc[0] if not br.empty else None

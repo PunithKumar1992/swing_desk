@@ -22,7 +22,9 @@ def _stats_tiles(s: dict) -> None:
         ui.tile("Expectancy", f"{ui.fmt(s.get('expectancy_r'), 3)}R", f"total {ui.fmt(s.get('total_r'), 1)}R",
                 C["green"] if (s.get("expectancy_r") or 0) > 0 else C["red"]),
         ui.tile("Profit factor", ui.fmt(s.get("profit_factor"), 2), "gross win / gross loss"),
-        ui.tile("Max drawdown", ui.fmt(s.get("max_drawdown_pct"), 1, pct=True), "on R-based equity", C["red"]),
+        ui.tile("Max drawdown", ui.fmt(s.get("max_drawdown_pct"), 1, pct=True),
+                f"daily marked · closed trades only {ui.fmt(s.get('max_drawdown_closed_pct'), 1, pct=True)}" if s.get("max_drawdown_closed_pct") is not None
+                else "on R-based equity", C["red"]),
         ui.tile("CAGR", ui.fmt(s.get("cagr_pct"), 1, pct=True), "compounded risk per trade", C["yellow"]),
     ], cols=6)
 
@@ -60,6 +62,38 @@ def _calibration(cal: dict, min_score_used: float = 0) -> None:
                   "Bands whose intervals overlap heavily are not reliably different.</div>")
 
 
+WF_TEXT = {"ROBUST": ("green", "The best setting kept working on months it had not seen. This is the evidence you want before trusting a setup."),
+           "NOT ROBUST": ("red", "What looked best in the past did not hold up in the following months. Do not trade this screener with real money."),
+           "INSUFFICIENT": ("grey", "Not enough history or trades for an out-of-sample test yet.")}
+
+
+def _walk_forward(sid: str) -> None:
+    with ui.panel(f"Walk-forward test · {sid} {BY_ID[sid].name}", "LABX WF",
+                  sub="Picks the best entry/exit setting on 6 months, then tests it on the next 2 months it has never seen; repeats"):
+        c = st.columns([1, 1, 2])
+        tm = c[0].selectbox("Train months", [4, 6, 9, 12], index=1, key="wfs_tm")
+        sm = c[1].selectbox("Test months", [1, 2, 3], index=1, key="wfs_sm")
+        if c[2].button(f"RUN WALK-FORWARD FOR {sid}", key="wfs_go", width="stretch"):
+            with st.spinner("Simulating 6 settings over the whole history…"), db.market(read_only=True) as con:
+                st.session_state["wfs_res"] = (sid, backtest.walk_forward_screen(con, sid, int(tm), int(sm)))
+        got = st.session_state.get("wfs_res")
+        if not got or got[0] != sid:
+            ui.html_block("<div class='mut'>A backtest over the whole history can be tuned to look good. This test only counts results "
+                          "on months the setting was not chosen on.</div>")
+            return
+        w = got[1]
+        col, text = WF_TEXT[w["verdict"]]
+        ui.html_block(f"<div><b style='color:{C[col]}'>{w['verdict']}</b> · {text}</div>"
+                      f"<div class='mut'>out-of-sample: {w.get('oos_trades', 0)} trades, "
+                      f"{'–' if w.get('oos_exp_r') is None else format(w['oos_exp_r'], '+.2f') + 'R'} average · "
+                      f"positive test windows {ui.fmt(w.get('pos_windows'), 0, pct=True)} · stayed out of {w.get('stay_out', 0)} window(s)</div>")
+        if not w["windows"].empty:
+            ui.table(w["windows"], fmts={"train_exp_r": lambda v, r: ui.updown(v, 2, False), "test_exp_r": lambda v, r: ui.updown(v, 2, False)},
+                     numeric={"train_trades", "train_exp_r", "test_trades", "test_exp_r"})
+        with st.expander("Each setting over the whole history (in-sample, for reference)"):
+            ui.table(w["grid"], fmts={"expectancy_r": lambda v, r: ui.updown(v, 2, False)}, numeric={"trades", "expectancy_r", "win_rate"})
+
+
 def _backtest() -> None:
     rng = data.q("SELECT min(date) lo, max(date) hi FROM screen_results").iloc[0]
     if pd.isna(rng["lo"]):
@@ -68,7 +102,7 @@ def _backtest() -> None:
     with ui.panel("Backtest", "LABX BT"):
         with st.form("bt_form"):
             c = st.columns(6)
-            sid = c[0].selectbox("Screener", [s.id for s in SCREENS], index=6, format_func=lambda s: f"{s} {BY_ID[s].name}")
+            sid = c[0].selectbox("Screener", [s.id for s in SCREENS], index=6, key="bt_sid", format_func=lambda s: f"{s} {BY_ID[s].name}")
             start = c[1].date_input("From", pd.Timestamp(rng["lo"]).date(), min_value=pd.Timestamp(rng["lo"]).date(), max_value=pd.Timestamp(rng["hi"]).date())
             end = c[2].date_input("To", pd.Timestamp(rng["hi"]).date(), min_value=pd.Timestamp(rng["lo"]).date(), max_value=pd.Timestamp(rng["hi"]).date())
             entry = c[3].selectbox("Entry", ["next_open", "trigger", "order_plan"], format_func=lambda x: {"next_open": "Next day open", "trigger": "Next day trigger above pivot", "order_plan": "V2 order plan (buy-stop + cap)"}[x])
@@ -79,13 +113,15 @@ def _backtest() -> None:
             rt = c[1].number_input("R target (0=off)", 0.0, 20.0, 3.0, 0.5)
             max_open = c[2].number_input("Max open positions", 1, 100, 10)
             slip = c[3].number_input("Slippage x (cap table)", 0.0, 10.0, 1.0, 0.25)
-            cost = c[4].number_input("Round-trip cost %", 0.0, 5.0, 0.25, 0.05)
+            cost = c[4].number_input("Flat cost % (0 = real charges)", 0.0, 5.0, 0.0, 0.05,
+                                     help="0 uses the charge-by-charge model (STT, stamp duty, exchange, SEBI, GST, DP charge) on a "
+                                          "position sized from your capital and risk. Enter a % to use a flat round-trip cost instead.")
             gate = c[5].toggle("Regime gate", True)
             go = st.form_submit_button("RUN BACKTEST", type="primary")
         if go:
             p = backtest.BTParams(screen_id=sid, start=start, end=end, entry=entry, trail="ema21" if trail == "ladder" else trail,
                                   exit_mode="ladder" if trail == "ladder" else "v1", time_stop=int(tstop), r_target=float(rt),
-                                  max_open=int(max_open), regime_gate=gate, min_score=float(min_score), slippage_mult=float(slip), cost_pct=float(cost))
+                                  max_open=int(max_open), regime_gate=gate, min_score=float(min_score), slippage_mult=float(slip), cost_pct=float(cost) if cost > 0 else None)
             with st.spinner("Simulating…"), db.market(read_only=True) as con:
                 st.session_state["bt_result"] = backtest.run(con, p)
         res = st.session_state.get("bt_result")
@@ -93,7 +129,8 @@ def _backtest() -> None:
             ui.html_block("<div class='mut'>Pick a screener and run. Signals come from stored screen_results (point-in-time, no look-ahead).</div>")
             return
         ui.html_block(f"<div class='sd-warn'>Survivorship bias: delisted stocks are missing from free data, so results look slightly better "
-                      f"than reality. Signal history covers {res['range'][0]} → {res['range'][1]}.</div>")
+                      f"than reality. Signal history covers {res['range'][0]} → {res['range'][1]}. Size buckets (and their slippage) "
+                      f"are ranked by traded value on each signal date, not today's index membership.</div>")
         if not res["stats"]:
             ui.empty("No trades for these settings.")
             return
@@ -241,9 +278,18 @@ def _paper() -> None:
         ui.tile("Market gate respected", ui.fmt(s["gate_ok_pct"], 0, pct=True), "trades not taken on ORANGE / RED days",
                 C["green"] if (s["gate_ok_pct"] or 0) >= 100 else C["orange"]),
     ], cols=4)
-    if s["closed"] < 30:
-        ui.html_block(f"<div class='mut' style='font-size:12.5px'>{s['closed']} of 30 closed trades so far. Fewer than 30 is mostly luck, "
-                      "so judge the results only after about 30.</div>")
+    rd = paper.readiness(T)
+    head_col = C["green"] if rd["ready"] else C["orange"]
+    with ui.panel("Am I ready for real money?", "", key="paper_ready",
+                  sub="Judged only on your paper record. Every check must pass."):
+        ui.html_block(f"<div style='font-size:15px;margin-bottom:6px'><b style='color:{head_col}'>"
+                      f"{'READY' if rd['ready'] else 'NOT YET'}</b> · {rd['passed']} of {rd['total']} checks passed. "
+                      + ("Start real money at <b>half</b> the size the app suggests, and keep recording every trade."
+                         if rd["ready"] else "Keep paper trading. Nothing is lost by waiting.") + "</div>")
+        ui.html_block("<table class='sd'><tbody>" + "".join(
+            f"<tr><td class='txt'>{'✅' if c['pass'] else '❌'} <b>{ui.esc(c['check'])}</b></td>"
+            f"<td class='txt num'>{ui.esc(c['value'])}</td><td class='txt mut'>{ui.esc(c['rule'])}</td></tr>"
+            for c in rd["checks"]) + "</tbody></table>")
     act = T[T["status"].isin(["PENDING", "OPEN"])]
     with ui.panel("Active paper trades", "", key="paper_active", sub="PENDING = order waiting to fill · OPEN = in the trade, marked at the last close"):
         if act.empty:
@@ -283,13 +329,45 @@ def _paper() -> None:
     st.download_button("EXPORT PAPER TRADES CSV", T.to_csv(index=False), "paper_trades.csv", "text/csv", key="paper_exp")
 
 
+def _weekly() -> None:
+    """Beginner weekly review over real and paper trades."""
+    from swingdesk.engines import review
+    days = st.radio("Period", [7, 14, 30], horizontal=True, format_func=lambda d: f"last {d} days", key="wk_days")
+    w = review.weekly(int(days))
+    with ui.panel("Lesson for next week", "", key="wk_lesson", sub="Rule-based, from what you actually did"):
+        ui.html_block(f"<div style='font-size:15px'><b>{ui.esc(w['lessons'][0])}</b></div>"
+                      + "".join(f"<div class='mut' style='margin-top:4px'>• {ui.esc(x)}</div>" for x in w["lessons"][1:]))
+
+    def _r(v):
+        return "–" if v is None else f"{v:+.2f}R"
+    ui.tiles([
+        ui.tile("Closed trades", f"{w['n']}", f"{w['n_real']} real · {w['n_paper']} paper"),
+        ui.tile("Win rate", ui.fmt(w["win_rate"], 0, pct=True), f"average {_r(w['avg_r'])}"),
+        ui.tile("Total", _r(w["total_r"]) if w["n"] else "–", "sum of R this period", C["green"] if w["total_r"] > 0 else C["red"]),
+        ui.tile("Rule overrides", f"{w['overrides']}", f"{w['unfilled']} paper order(s) never filled",
+                C["red"] if w["overrides"] else C["green"]),
+    ], cols=4)
+    if w["n"]:
+        b, wst = w["best"], w["worst"]
+        ui.html_block(f"<div style='margin:6px 0'>Best: <b>{ui.esc(b['symbol'])}</b> {_r(b['r_multiple'])} ({b['kind']}) · "
+                      f"Worst: <b>{ui.esc(wst['symbol'])}</b> {_r(wst['r_multiple'])} ({wst['kind']})</div>")
+        T = w["trades"][["kind", "symbol", "setup", "entry_date", "exit_date", "r_multiple", "market", "notes"]]
+        ui.table(T.rename(columns={"r_multiple": "R"}), fmts={"R": lambda v, r: ui.updown(v, 2, False),
+                                                               "notes": lambda v, r: f"<span class='mut'>{ui.esc(v or '')}</span>"},
+                 numeric={"R"})
+
+
 def render() -> None:
     ui.page_header('Review', 'Backtest & Journal', 'Which setups and market conditions actually pay you?')
-    t0, t1, t2, t3 = st.tabs(["PAPER TRADES", "BACKTEST", "TRADE JOURNAL", "V2 QUANT LAB & JOURNAL"])
+    t0, tw, t1, t2, t3 = st.tabs(["PAPER TRADES", "WEEKLY REVIEW", "BACKTEST", "TRADE JOURNAL", "V2 QUANT LAB & JOURNAL"])
     with t0:
         _paper()
+    with tw:
+        _weekly()
     with t1:
         _backtest()
+        if data.q("SELECT 1 FROM screen_results LIMIT 1").shape[0]:
+            _walk_forward(st.session_state.get("bt_sid") or SCREENS[6].id)
     with t2:
         _journal()
     with t3:

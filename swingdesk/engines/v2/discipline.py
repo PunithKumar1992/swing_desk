@@ -280,14 +280,14 @@ def import_fills(fills: pd.DataFrame) -> dict:
     finally:
         ucon.close()
     C, O = fifo_match(allf)
-    cost = float(config.get("risk.costs.delivery_pct", 0.25)) / 100
+    from ..costs import round_trip
     added = 0
     for r in C.itertuples():
         if db.user_query("SELECT 1 FROM trades WHERE symbol=? AND entry_date=? AND exit_date=? AND notes LIKE 'import%'",
                          [r.symbol, r.entry_date, r.exit_date]).empty:
             db.user_exec("""INSERT INTO trades (symbol, side, setup, entry_date, entry, qty, exit_date, exit, fees, notes, updated_at, exit_reason)
                             VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                         [r.symbol, "long", "import", r.entry_date, r.entry, r.qty, r.exit_date, r.exit, round(r.entry * r.qty * cost, 2),
+                         [r.symbol, "long", "import", r.entry_date, r.entry, r.qty, r.exit_date, r.exit, round(round_trip(r.entry * r.qty, r.exit * r.qty)['total'], 2),
                           "import: broker tradebook", _now(), "import"])
             added += 1
     for r in O.itertuples():

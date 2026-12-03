@@ -241,7 +241,18 @@ risk:
   max_per_sector: 3
   max_sector_pct: 30
   atr_stop_mult: 1.5
-  costs: {delivery_pct: 0.25, intraday_pct: 0.05}   # placeholder, verify current rates
+  costs:
+    delivery_pct: 0.25     # flat round-trip % (only used when a backtest is run with a flat cost)
+    intraday_pct: 0.05
+    model:                 # delivery charges, checked Dec 2026 - verify with your broker's charges page
+      stt_pct: 0.1         # STT on buy and on sell
+      stamp_buy_pct: 0.015 # stamp duty, buy side only
+      exchange_pct: 0.00307 # NSE transaction charge per side (from 1 Mar 2026)
+      sebi_pct: 0.0001     # SEBI turnover fee (Rs 10 per crore) per side
+      gst_pct: 18          # GST on brokerage + exchange + SEBI + DP
+      brokerage_pct: 0     # most discount brokers charge 0 for delivery
+      brokerage_max: 0     # cap per order in Rs (0 = no cap)
+      dp_per_sell: 15.93   # depository charge per stock sold, Rs (broker-specific)
 
 backtest:
   slippage_pct: {large: 0.1, mid: 0.2, small: 0.3, micro: 0.6}

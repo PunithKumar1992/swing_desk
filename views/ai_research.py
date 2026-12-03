@@ -64,7 +64,24 @@ def _protect_secret(value: bytes, decrypt: bool = False) -> bytes:
         kernel32.LocalFree(ctypes.cast(result_blob.pbData, ctypes.c_void_p))
 
 
+def _from_secrets(settings: dict) -> dict:
+    """AI_API_KEY / AI_ENDPOINT / AI_MODEL in Streamlit Secrets (or env) win over the local file. Use these on Streamlit
+    Cloud: its disk is wiped on every restart and Windows key encryption is not available there."""
+    from swingdesk.core.cloud_sync import _secret
+    for key, name in (("api_key", "AI_API_KEY"), ("endpoint", "AI_ENDPOINT"), ("model", "AI_MODEL")):
+        v = _secret(name)
+        if v:
+            settings[key] = v
+            settings["from_secrets"] = True
+    return settings
+
+
 def _load_settings() -> tuple[dict, str | None]:
+    settings, err = _load_file_settings()
+    return _from_secrets(settings), err
+
+
+def _load_file_settings() -> tuple[dict, str | None]:
     settings = {"endpoint": DEFAULT_ENDPOINT, "model": DEFAULT_MODEL, "api_key": ""}
     if not SETTINGS_PATH.exists():
         return settings, None
@@ -412,6 +429,11 @@ def render() -> None:
     with config_tab:
         st.subheader("LLM provider settings")
         st.caption("Settings are saved locally. On Windows, the API key is encrypted for your Windows user account.")
+        if settings.get("from_secrets"):
+            st.info("Using settings from Streamlit Secrets (AI_API_KEY / AI_ENDPOINT / AI_MODEL). They override anything saved here.")
+        else:
+            st.caption("On Streamlit Cloud, put AI_API_KEY (and optionally AI_ENDPOINT, AI_MODEL) in the app's Settings → Secrets "
+                       "instead: the cloud disk is wiped on every restart.")
         endpoint = st.text_input("OpenAI-compatible API base URL", value=settings["endpoint"], key="ai_cfg_endpoint")
         model = st.text_input("Model", value=settings["model"], key="ai_cfg_model")
         api_key = st.text_input("API key", value=settings["api_key"], type="password", key="ai_cfg_api_key")

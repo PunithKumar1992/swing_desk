@@ -8,6 +8,7 @@ import streamlit as st
 
 from swingdesk.core import config, db
 from swingdesk.engines import risk
+from ui import v2 as ui_v2
 from ui import charts, components as ui, data, shell
 from ui.theme import C
 
@@ -149,12 +150,14 @@ def _holdings(rg) -> None:
                 qty = c[3].number_input("Qty", 0, 10**9, 0, key="hp_q")
                 setup = c[4].text_input("Setup", "S5", key="hp_setup")
                 dt = c[5].date_input("Entry date", datetime.now().date(), key="hp_d")
-                if st.button("RECORD POSITION", type="primary", key="hp_add", disabled=not (e and qty)):
-                    u = data.q("SELECT sector, cap_bucket FROM universe WHERE symbol = ?", s)
+                u = data.q("SELECT sector, cap_bucket FROM universe WHERE symbol = ?", s)
+                sec = u["sector"].iloc[0] if not u.empty else None
+                ok, note = (ui_v2.guard_box(e, stp, qty, sec, "hp_guard", dt) if e and qty else (False, ""))
+                if st.button("RECORD POSITION", type="primary", key="hp_add", disabled=not (e and qty and ok)):
                     db.user_exec("""INSERT INTO trades (symbol, side, setup, entry_date, entry, stop, qty, fees, regime_at_entry, sector,
                                     cap_bucket, notes, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                                  [s, "long", setup, dt.isoformat(), e, stp, qty, 0, rg["state"] if rg is not None else None,
-                                  u["sector"].iloc[0] if not u.empty else None, u["cap_bucket"].iloc[0] if not u.empty else None, "",
+                                  sec, u["cap_bucket"].iloc[0] if not u.empty else None, note,
                                   datetime.now().isoformat(timespec="seconds")])
                     st.rerun()
             with t2:

@@ -44,14 +44,18 @@ def size_position(capital: float, entry: float, stop: float, regime_mult: float,
     if regime_mult == 0:
         limiting = "regime RED (0x)"
     sgn = 1 if side == "long" else -1
-    cost_pct = r["costs"]["intraday_pct" if intraday else "delivery_pct"]
     value = qty * entry
+    if intraday:
+        est = value * r["costs"]["intraday_pct"] / 100
+    else:
+        from .costs import round_trip
+        est = round_trip(value, value)["total"] if value > 0 else 0.0
     return Sizing(risk_amount=round(risk_amount, 2), per_share_risk=round(per, 2), qty_risk=qty_risk,
                   qty_cap=qty_cap, qty_liquidity=qty_liq if qty_liq < 10**12 else -1, qty=qty,
                   position_value=round(value, 2), position_pct=round(value / capital * 100, 2) if capital else 0,
                   risk_pct_of_entry=round(per / entry * 100, 2) if entry else 0,
                   target_2r=round(entry + sgn * 2 * per, 2), target_3r=round(entry + sgn * 3 * per, 2),
-                  est_costs=round(value * cost_pct / 100 * 2, 2), limiting=limiting)
+                  est_costs=round(est, 2), limiting=limiting)
 
 
 def stop_options(entry: float, contraction_low: float | None, atr: float | None, ema21: float | None) -> pd.DataFrame:

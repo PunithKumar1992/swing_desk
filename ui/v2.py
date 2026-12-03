@@ -43,6 +43,56 @@ def latest_gate(d=None) -> dict | None:
     return r
 
 
+def current_gate(rg=None) -> dict:
+    """Today's buy rules for guard checks: V2 gate when present, else the V1 regime."""
+    g = latest_gate()
+    if g is not None:
+        return {"state": g["final_state"], "risk_mult": float(g["risk_mult"]), "max_new_entries": int(g["max_new_entries"])}
+    rg = rg if rg is not None else data.regime_row()
+    if rg is None:
+        return {"state": "GREEN", "risk_mult": 1.0, "max_new_entries": None}
+    return {"state": rg["state"], "risk_mult": float(rg["risk_mult"]), "max_new_entries": None}
+
+
+def guard_box(entry: float, stop: float, qty: int, sector: str | None, key: str, on=None) -> tuple[bool, str]:
+    """Show the guard-rail checks for a trade about to be recorded. Returns (allowed, note for the journal).
+    Blocks can be overridden only by ticking the box and writing a reason, which is saved with the trade."""
+    from swingdesk.engines import guards
+    issues = guards.check(entry, stop, int(qty or 0), sector, current_gate(), on)
+    blocks = [m for lv, m in issues if lv == "block"]
+    for lv, m in issues:
+        ui.html_block(f"<div class='{'sd-warn' if lv == 'warn' else 'sd-err'}' style='margin:3px 0;"
+                      f"{'' if lv == 'warn' else 'border-color:#EF4444;color:#FCA5A5'}'>{'⛔' if lv == 'block' else '⚠️'} {ui.esc(m)}</div>")
+    if not blocks:
+        return True, ""
+    over = st.checkbox("I understand and want to break these rules anyway", key=f"{key}_over")
+    why = st.text_input("Why? (saved in the journal so you can review it later)", key=f"{key}_why", disabled=not over)
+    if over and why.strip():
+        return True, "RULE OVERRIDE: " + why.strip() + " | " + " / ".join(blocks)
+    return False, ""
+
+
+def today_line(rg) -> None:
+    """One sentence a beginner can act on, at the top of Pulse."""
+    g = latest_gate()
+    if g is not None:
+        state, n, mult, grade = g["final_state"], int(g["max_new_entries"]), float(g["risk_mult"]), g["min_grade"]
+    else:
+        state = {"YELLOW": "AMBER", "ORANGE": "RED"}.get(rg["state"], rg["state"])
+        n, mult, grade = (3 if state == "GREEN" else 2), float(rg["risk_mult"]), "B"
+    if state == "GREEN" and mult > 0:
+        text = f"<b>Normal day.</b> Up to <b>{n}</b> new trades at the size Trade Ideas shows. Always place the stop loss."
+    elif state == "RED" or mult == 0 or n == 0:
+        text = ("<b>No new buys today.</b> Only manage open trades: keep stops in place, move them up, sell at targets. "
+                "Sitting in cash is a position.")
+    else:
+        text = (f"<b>Be selective.</b> At most <b>{n}</b> new trades, at <b>×{mult:g}</b> size, grade <b>{grade}</b> or better, "
+                "RS 85+ only. As a beginner, taking no trade today is a fine choice.")
+    col = GATE_COLOR.get(state, C["grey"])
+    ui.html_block(f"<div class='sd-card' style='border-color:{col}88;background:linear-gradient(90deg,{col}1F,transparent);"
+                  f"padding:12px 16px;font-size:15px;margin-bottom:8px'>{gate_pill(state)}&nbsp; <b>Today:</b> {text}</div>")
+
+
 def gate_panel() -> None:
     """V2 Market Gate on Pulse: final state, risk dial, reasons, geo-stress, 1-month highs, cues, events, digest."""
     g = latest_gate()

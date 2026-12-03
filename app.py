@@ -48,6 +48,8 @@ PAGES = {
     "analysis": st.Page(analysis.render, title="Stock Analysis", icon=":material/query_stats:", url_path="analysis"),
     "ai_research": st.Page(ai_research.render, title="AI Research", icon=":material/psychology:", url_path="ai-research"),
 }
+simple = shell.simple_mode()
+menu_box = st.sidebar.container() if simple else None  # filled after st.navigation so page links resolve
 shell.sidebar()
 nav = st.navigation({
     "Start here": [PAGES["ideas"], PAGES["briefing"]],
@@ -55,7 +57,9 @@ nav = st.navigation({
     "Research": [PAGES["scanboard"], PAGES["analysis"], PAGES["ai_research"]],
     "Trade": [PAGES["focus"], PAGES["entry"], PAGES["screens"], PAGES["stock"], PAGES["plan"]],
     "Review": [PAGES["lab"], PAGES["gym"], PAGES["data"]],
-}, position="sidebar")
+}, position="hidden" if simple else "sidebar")
+if simple:
+    shell.simple_menu(PAGES, menu_box)
 
 goto = st.session_state.pop("_goto", None)
 if goto and goto in PAGES and PAGES[goto].url_path != nav.url_path:

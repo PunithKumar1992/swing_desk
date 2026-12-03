@@ -32,7 +32,7 @@ RULES_MD = """
 - **Target 1:** sells half and moves the stop to the buy price.
 - **Target 2:** sells the rest. After Target 1, a close below the 21-day average (10-day for pullbacks) also exits the rest.
 - **Time stop:** no Target 1 within 15 sessions → exits at the close.
-- Round-trip charges (0.25% by default) are deducted. **R** = result ÷ the money risked per share.
+- Real delivery charges are deducted (STT, stamp duty, exchange, SEBI, GST and the DP charge; see config). **R** = result ÷ the money risked per share.
 
 These are end-of-day prices, so real fills can be a little better or worse.
 """
@@ -104,7 +104,6 @@ def simulate(bars: pd.DataFrame, t: dict) -> dict:
     R = fill_px - stop0
     if R <= 0:  # filled at or below the stop (a gap down through it): treat as an immediate stop-out at the open
         R = max(plan - stop0, 1e-9)
-    cost_ps = float(config.get("risk.costs.delivery_pct", 0.25)) / 100 * fill_px
     stop, sold, realised, t1_hit = stop0, 0, 0.0, False
     exit_i, reason = None, None
     time_stop = int(_p("time_stop_sessions", 15))
@@ -131,12 +130,15 @@ def simulate(bars: pd.DataFrame, t: dict) -> dict:
             sold, exit_i, reason = qty, k, f"time stop ({time_stop} sessions, no Target 1)"
             break
     out.update(entry_date=dates[fill_i], entry=round(fill_px, 2), t1_hit=int(t1_hit), cur_stop=round(stop, 2))
+    from .costs import per_share
     if exit_i is not None:
         avg = realised / qty
+        cost_ps = per_share(fill_px, avg, qty)
         out.update(status="CLOSED", exit_date=dates[exit_i], exit=round(avg, 2), exit_reason=reason,
                    r_multiple=round((avg - fill_px - cost_ps) / R, 3), pnl=round((avg - fill_px - cost_ps) * qty, 2))
     else:  # still open: mark the rest at the last close
         mark = (realised + (qty - sold) * c[-1]) / qty
+        cost_ps = per_share(fill_px, mark, qty)
         out.update(status="OPEN", r_multiple=round((mark - fill_px - cost_ps) / R, 3), pnl=round((mark - fill_px - cost_ps) * qty, 2))
     return out
 
@@ -187,6 +189,34 @@ def cancel(trade_id: int) -> None:
 
 def delete(trade_id: int) -> None:
     db.user_exec("DELETE FROM paper_trades WHERE id=?", [int(trade_id)])
+
+
+def readiness(T: pd.DataFrame) -> dict:
+    """'Am I ready for real money?' Each check passes or fails on the paper record; all must pass."""
+    closed = (T[T["status"] == "CLOSED"] if not T.empty else T)
+    closed = closed.sort_values("exit_date") if not closed.empty else closed
+    r = closed["r_multiple"].astype(float) if not closed.empty else pd.Series(dtype=float)
+    s = stats(T) if not T.empty else {"gate_ok_pct": None}
+    n_min = int(_p("ready_min_trades", 30))
+    span = ((pd.Timestamp(closed["exit_date"].max()) - pd.Timestamp(closed["entry_date"].min())).days if len(r) else 0)
+    dd = float((r.cumsum() - r.cumsum().cummax()).min()) if len(r) else 0.0
+    last10 = r.tail(10)
+    checks = [
+        ("Enough trades", len(r) >= n_min, f"{len(r)} of {n_min} closed paper trades", "Fewer trades than this is mostly luck."),
+        ("Makes money on average", len(r) > 0 and r.mean() > 0, f"expectancy {r.mean():+.2f}R" if len(r) else "no closed trades",
+         "Average result per trade must be above 0R after charges."),
+        ("Still working lately", len(last10) >= 10 and last10.mean() >= 0, f"last 10 trades {last10.mean():+.2f}R" if len(last10) else "–",
+         "The most recent 10 trades must not be losing on average."),
+        ("Survives bad runs", len(r) > 0 and dd > -10, f"worst dip {dd:+.1f}R" if len(r) else "–",
+         "The deepest drop from a high must stay smaller than 10R (10% of capital at 1% risk)."),
+        ("Respects the market gate", s["gate_ok_pct"] is not None and s["gate_ok_pct"] >= 95,
+         f"{s['gate_ok_pct']:.0f}% outside ORANGE / RED" if s["gate_ok_pct"] is not None else "–",
+         "No new buys on ORANGE or RED days."),
+        ("Tested over time", span >= 56, f"{span} days of trading", "At least 8 weeks, so more than one market mood is included."),
+    ]
+    ok = all(c[1] for c in checks)
+    return {"ready": ok, "checks": [{"check": a, "pass": bool(b), "value": c, "rule": d} for a, b, c, d in checks],
+            "passed": sum(bool(c[1]) for c in checks), "total": len(checks)}
 
 
 def stats(T: pd.DataFrame) -> dict:

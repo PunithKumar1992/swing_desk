@@ -10,6 +10,7 @@ import streamlit as st
 from swingdesk.core import config, db
 from swingdesk.engines import metrics, risk
 from swingdesk.engines.screeners import BY_ID, SCREENS
+from ui import v2 as ui_v2
 from ui import charts, components as ui, data
 from ui.theme import C, HEAT_COLOR, QUAD_COLOR
 
@@ -103,6 +104,8 @@ def planner(sym: str, last: pd.Series, setup: dict) -> None:
               ui.tile("Est. costs", f"₹{s.est_costs:,.0f}", "round trip, verify current rates", C["grey"])], cols=3)
     ui.html_block(f"<div class='mut' style='font-size:11px;margin-top:4px'>Caps: risk qty {s.qty_risk:,} · position cap {s.qty_cap:,} · "
                   f"liquidity cap {s.qty_liquidity if s.qty_liquidity >= 0 else 'n/a':,} (1% of 20-day avg volume)</div>")
+    u_sec = data.q("SELECT sector FROM universe WHERE symbol = ?", sym)
+    guard_ok, guard_note = ui_v2.guard_box(entry, stop, s.qty, u_sec["sector"].iloc[0] if not u_sec.empty else None, f"st_guard_{sym}")
     b = st.columns(3)
     if b[0].button("SAVE LEVELS TO WATCHLIST", type="primary"):
         now = datetime.now().isoformat(timespec="seconds")
@@ -111,13 +114,13 @@ def planner(sym: str, last: pd.Series, setup: dict) -> None:
                         target=excluded.target, updated_at=excluded.updated_at""",
                      [sym, "WATCHING", now[:10], entry, stop, s.target_3r, setup.get("setup", ""), "", now])
         st.rerun()
-    if b[1].button("RECORD AS OPEN POSITION"):
+    if b[1].button("RECORD AS OPEN POSITION", disabled=not guard_ok, help=None if guard_ok else "Blocked by the rules above"):
         u = data.q("SELECT sector, cap_bucket FROM universe WHERE symbol = ?", sym)
         db.user_exec("""INSERT INTO trades (symbol, side, setup, entry_date, entry, stop, qty, fees, regime_at_entry, sector, cap_bucket,
                         notes, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                      [sym, "long", setup.get("screen_id", ""), datetime.now().date().isoformat(), entry, stop, s.qty, s.est_costs / 2,
                       rg["state"] if rg is not None else None, u["sector"].iloc[0] if not u.empty else None,
-                      u["cap_bucket"].iloc[0] if not u.empty else None, "", datetime.now().isoformat(timespec="seconds")])
+                      u["cap_bucket"].iloc[0] if not u.empty else None, guard_note, datetime.now().isoformat(timespec="seconds")])
         st.rerun()
 
 

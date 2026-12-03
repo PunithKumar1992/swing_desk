@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS paper_trades (
     regime_state TEXT, verdict TEXT, score REAL, status TEXT, entry_date TEXT, entry REAL, exit_date TEXT, exit REAL,
     exit_reason TEXT, r_multiple REAL, pnl REAL, t1_hit INTEGER DEFAULT 0, cur_stop REAL, last_close REAL, notes TEXT,
     updated_at TEXT);
+CREATE TABLE IF NOT EXISTS user_settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
 """
 
 
@@ -299,6 +300,18 @@ def user_query(sql: str, params: Sequence | None = None) -> pd.DataFrame:
         return pd.read_sql_query(sql, con, params=params or [])
     finally:
         con.close()
+
+
+def user_setting(key: str, default: str | None = None) -> str | None:
+    """A small preference kept in the user store (so it is backed up with the journal)."""
+    df = user_query("SELECT value FROM user_settings WHERE key = ?", [key])
+    return default if df.empty else df["value"].iloc[0]
+
+
+def set_user_setting(key: str, value: str) -> None:
+    from datetime import datetime
+    user_exec("INSERT INTO user_settings (key, value, updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET "
+              "value=excluded.value, updated_at=excluded.updated_at", [key, str(value), datetime.now().isoformat(timespec="seconds")])
 
 
 def user_exec(sql: str, params: Sequence | None = None) -> int:

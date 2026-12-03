@@ -153,6 +153,44 @@ def _is_demo() -> bool:
         return False
 
 
+BEGINNER_PAGES = [("Start here", ["ideas"]), ("Market", ["pulse"]), ("Research", ["analysis"]),
+                  ("Trade", ["plan"]), ("Review", ["lab", "gym", "data"])]
+
+
+def simple_mode() -> bool:
+    """Beginner mode: on by default; saved in the user store so it survives restarts."""
+    if "simple_mode" not in st.session_state:
+        try:
+            st.session_state["simple_mode"] = (db.user_setting("simple_mode", "1") == "1")
+        except Exception:  # noqa: BLE001
+            st.session_state["simple_mode"] = True
+    return bool(st.session_state["simple_mode"])
+
+
+def _save_simple() -> None:
+    db.set_user_setting("simple_mode", "1" if st.session_state.get("simple_mode") else "0")
+
+
+def simple_menu(pages: dict, box) -> None:
+    """The short beginner menu (st.navigation is hidden in beginner mode, but every page stays reachable by link)."""
+    with box:
+        for head, keys in BEGINNER_PAGES:
+            ui.html_block(f"<div class='mut' style='font:600 11px var(--sans);letter-spacing:.08em;margin:10px 0 2px 4px'>"
+                          f"{head.upper()}</div>")
+            for k in keys:
+                st.page_link(pages[k])
+
+
+def mode_and_glossary() -> None:
+    from .glossary import TERMS
+    with st.sidebar:
+        st.toggle("Beginner mode", key="simple_mode", on_change=_save_simple,
+                  help="Shows only the 7 pages a beginner needs. Turn off to see every page.")
+        with st.popover("Words explained", icon=":material/menu_book:", width="stretch"):
+            for term, text in TERMS.items():
+                st.markdown(f"**{term}** — {text}")
+
+
 def sidebar() -> None:
     """Brand, data status and shortcut hints in the sidebar (navigation is added by st.navigation)."""
     busy = is_busy()
@@ -177,6 +215,7 @@ def sidebar() -> None:
                        f"{ui.state_pill(rg['state'])}<span class='num' style='color:var(--muted);font-size:12px'>"
                        f"score <b style='color:var(--text)'>{rg['score']:.0f}</b> · risk {rg['risk_mult']:g}x</span></div>")
             ui.html_block(f"<div class='sd-side-card'><div class='k'>Market data as of</div><div class='v'>{date_s}{demo}</div>{reg}</div>")
+    mode_and_glossary()
 
 
 def _sidebar_footer() -> None:

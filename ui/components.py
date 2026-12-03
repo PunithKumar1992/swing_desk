@@ -114,8 +114,12 @@ def info(msg_html: str) -> None:
     html_block(f"<div class='sd-info'>{msg_html}</div>")
 
 
-def tile(caption: str, value: str, sub: str = "", color: str = C["amber"]) -> str:
-    return (f"<div class='sd-tile' style='--tile-c:{color}'><div class='cap'>{esc(caption)}</div>"
+def tile(caption: str, value: str, sub: str = "", color: str = C["amber"], tip: str | None = None) -> str:
+    from .glossary import tip as _gloss
+    t = _gloss(caption) if tip is None else tip
+    cap = (f"<div class='cap' title='{esc(t)}' style='cursor:help;text-decoration:underline dotted;text-underline-offset:3px'>"
+           f"{esc(caption)}</div>") if t else f"<div class='cap'>{esc(caption)}</div>"
+    return (f"<div class='sd-tile' style='--tile-c:{color}'>{cap}"
             f"<div class='val'>{value}</div><div class='sub'>{sub}</div></div>")
 
 
