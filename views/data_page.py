@@ -113,6 +113,68 @@ def _replay_panel() -> None:
             st.caption("History is incomplete. Run V2 REPLAY HISTORY to resume the missing sessions, then merge if prompted.")
 
 
+_SYNC_SETUP = """
+**Why:** Streamlit Cloud wipes its disk on every redeploy, reboot and sleep, so the journal, watchlist and notes would be lost.
+Turn on the cloud backup once:
+
+1. On GitHub, create a new **private** repository, for example `swingdesk-userdata`, with a README. Never use a public repository: the journal holds your trades.
+2. GitHub → Settings → Developer settings → **Fine-grained tokens** → Generate. Repository access: **only** that private repository. Permissions: **Contents: Read and write**.
+3. In Streamlit Cloud → your app → **Settings → Secrets**, add:
+```toml
+USERDATA_REPO = "your-github-name/swingdesk-userdata"
+USERDATA_TOKEN = "github_pat_..."
+```
+4. Save. The app restarts and backs up after every change. To move your laptop journal to the cloud first, use **Download** here on the laptop, then **Upload** on the cloud app.
+"""
+
+
+def _user_data_panel() -> None:
+    from swingdesk.core import user_sync
+    s = user_sync.status()
+    with ui.panel("Your journal & watchlist backup", "DATA USER",
+                  sub="Trades, watchlist, notes, plans and backtests (data/user.sqlite)"):
+        if s["enabled"]:
+            ok = s["can_backup"] and not s["last_error"]
+            col = C["green"] if ok else C["red"]
+            word = "ON" if ok else ("OFF" if not s["can_backup"] else "ERROR")
+            ui.html_block(f"<div>Cloud backup <b style='color:{col}'>{word}</b> → private repo <code>{ui.esc(s['repo'])}</code> · "
+                          f"start-up: {ui.esc(s['restore_status'])} · last backup: {ui.esc(s['last_backup'] or 'none this session')}"
+                          f"{' · uploading…' if s['uploading'] else ''}</div>")
+            if s["last_error"]:
+                ui.html_block(f"<div class='sd-warn'>{ui.esc(s['last_error'])}</div>")
+            if not s["can_backup"]:
+                ui.html_block("<div class='sd-warn'>Backups are paused because the start-up restore failed: uploading now could "
+                              "overwrite your saved journal with an empty one. Check the token and repo name, then Reboot the app.</div>")
+        else:
+            ui.html_block("<div class='sd-warn'>Cloud backup is OFF. On Streamlit Cloud your journal is deleted on every redeploy, "
+                          "reboot or sleep. Running on your own computer is safe.</div>")
+            with st.expander("How to turn on the cloud backup (5 minutes, free)"):
+                st.markdown(_SYNC_SETUP)
+        c = st.columns(3)
+        if c[0].button("BACK UP NOW", key="usr_backup", disabled=not (s["enabled"] and s["can_backup"]), width="stretch"):
+            with st.spinner("Uploading…"):
+                r = user_sync.backup(force=True, wait=True)
+            (st.success if r in ("saved", "unchanged") else st.error)(
+                "Backed up." if r == "saved" else "Already up to date." if r == "unchanged" else f"Backup {r}: {user_sync.status()['last_error']}")
+        try:
+            snap = user_sync.snapshot_bytes()
+            c[1].download_button("DOWNLOAD JOURNAL FILE", snap, f"swingdesk_user_{pd.Timestamp.now():%Y%m%d}.sqlite",
+                                 "application/x-sqlite3", key="usr_dl", width="stretch")
+        except Exception as exc:  # noqa: BLE001
+            c[1].caption(f"Download unavailable: {exc}")
+        up = c[2].file_uploader("Upload a journal file", type=["sqlite", "db"], key="usr_up", label_visibility="collapsed")
+        if up is not None:
+            ui.html_block("<div class='sd-warn'>Uploading <b>replaces</b> the journal, watchlist and notes in this app with the file's contents.</div>")
+            if st.button(f"REPLACE WITH {ui.esc(up.name)}", key="usr_up_go", type="primary"):
+                err = user_sync.replace_from_upload(up.getvalue())
+                if err:
+                    st.error(err)
+                else:
+                    st.cache_data.clear()
+                    r = user_sync.backup(force=True, wait=True) if s["enabled"] else "off"
+                    st.success("Journal replaced." + (" Cloud copy updated." if r == "saved" else ""))
+
+
 def render() -> None:
     ui.page_header('Review', 'Data & Settings', 'Data freshness, update runs and every threshold in one place.')
     demo = data.q("SELECT value FROM meta WHERE key = 'demo'")
@@ -157,6 +219,7 @@ def render() -> None:
                       "<code>python update.py</code> · <code>python backfill.py</code> · <code>python -m swingdesk.tasks rebuild</code>. "
                       "Schedule update.bat in Windows Task Scheduler for 7:30 PM on weekdays.</div>")
 
+    _user_data_panel()
     _replay_panel()
 
     with ui.panel("Update log (run_log, last 40 rows)", "DATA LOG"):

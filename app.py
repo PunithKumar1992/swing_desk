@@ -6,13 +6,14 @@ import streamlit as st
 st.set_page_config(page_title="SwingDesk", page_icon=":material/candlestick_chart:", layout="wide",
                    initial_sidebar_state="expanded")
 
-from swingdesk.core import cloud_sync, db  # noqa: E402
+from swingdesk.core import cloud_sync, db, user_sync  # noqa: E402
 from ui import shell, theme  # noqa: E402
 from views import analysis, briefing, dashboard, data_page, entry, focus, gym, ideas, lab, plan, pulse, radar, scanboard, screens, sectors, stock, ai_research  # noqa: E402
 
 theme.inject()
 cloud_sync.check_password()
 cloud_sync.ensure_cloud_data()
+user_sync.restore()  # before anything opens data/user.sqlite (cloud disks start empty)
 
 
 @st.cache_resource
@@ -65,5 +66,7 @@ try:
     nav.run()
 except db.DatabaseBusy:
     st.warning("The database is busy because an update is running. This page will load when it finishes — press R to retry.")
+finally:  # also runs on st.rerun / st.stop, so a write followed by a rerun is still backed up
+    user_sync.after_run()
 shell.ticker()
 shell.hotkeys()
