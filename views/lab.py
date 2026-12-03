@@ -213,9 +213,81 @@ def _journal() -> None:
         st.download_button("EXPORT JOURNAL CSV", tr.to_csv(index=False), "journal.csv", "text/csv", key="jr_exp")
 
 
+PAPER_COLOR = {"PENDING": C["yellow"], "OPEN": C["blue"], "CLOSED": C["grey"], "EXPIRED": C["grey"], "CANCELLED": C["grey"]}
+
+
+def _paper() -> None:
+    """Paper trades saved from Trade Ideas, played out on end-of-day prices."""
+    from swingdesk.engines import paper
+    try:
+        paper.evaluate()
+    except db.DatabaseBusy:
+        st.info("Prices are being updated; paper results refresh when the update finishes.")
+    T = data.uq("SELECT * FROM paper_trades ORDER BY coalesce(entry_date, plan_date) DESC, id DESC")
+    if T.empty:
+        ui.empty("Open Trade Ideas and press Paper trade on any card. The app saves the plan and, every evening after the data "
+                 "update, checks whether it would have filled, hit the stop or reached the targets.", "No paper trades yet")
+        return
+    s = paper.stats(T)
+
+    def _r(v, d=2):
+        return "–" if v is None else f"{v:+.{d}f}R"
+    ui.tiles([
+        ui.tile("Closed paper trades", f"{s['closed']}", f"{s['open']} open · {s['pending']} waiting to fill"),
+        ui.tile("Win rate", ui.fmt(s["win_rate"], 0, pct=True), f"avg win {_r(s['avg_win_r'])} · loss {_r(s['avg_loss_r'])}",
+                C["green"] if (s["win_rate"] or 0) >= 40 else C["yellow"]),
+        ui.tile("Expectancy", _r(s["expectancy_r"]), f"total {_r(s['total_r'], 1)} · ₹{s['pnl']:,.0f}",
+                C["green"] if (s["expectancy_r"] or 0) > 0 else C["red"]),
+        ui.tile("Market gate respected", ui.fmt(s["gate_ok_pct"], 0, pct=True), "trades not taken on ORANGE / RED days",
+                C["green"] if (s["gate_ok_pct"] or 0) >= 100 else C["orange"]),
+    ], cols=4)
+    if s["closed"] < 30:
+        ui.html_block(f"<div class='mut' style='font-size:12.5px'>{s['closed']} of 30 closed trades so far. Fewer than 30 is mostly luck, "
+                      "so judge the results only after about 30.</div>")
+    act = T[T["status"].isin(["PENDING", "OPEN"])]
+    with ui.panel("Active paper trades", "", key="paper_active", sub="PENDING = order waiting to fill · OPEN = in the trade, marked at the last close"):
+        if act.empty:
+            ui.html_block("<div class='mut'>None right now.</div>")
+        else:
+            v = act[["id", "symbol", "setup", "status", "plan_date", "plan_entry", "entry", "cur_stop", "t1", "t2", "qty", "last_close",
+                     "r_multiple", "pnl"]].rename(columns={"plan_entry": "buy at", "cur_stop": "stop now", "r_multiple": "R now", "pnl": "P&L now"})
+            ui.table(v, fmts={"status": lambda x, r: ui.tag(x, PAPER_COLOR.get(x)), "R now": lambda x, r: ui.updown(x, 2, False),
+                              "P&L now": lambda x, r: ui.updown(x, 0, False)},
+                     numeric={"buy at", "entry", "stop now", "t1", "t2", "qty", "last_close", "R now", "P&L now"})
+            pend = act[act["status"] == "PENDING"]
+            if not pend.empty:
+                c = st.columns([2, 1, 3])
+                pick = c[0].selectbox("Cancel a waiting order", pend["id"].tolist(), key="paper_cancel_pick",
+                                      format_func=lambda i: f"#{i} {pend.set_index('id').loc[i, 'symbol']}")
+                if c[1].button("CANCEL ORDER", key="paper_cancel"):
+                    paper.cancel(int(pick))
+                    st.rerun()
+    done = T[T["status"].isin(paper.FINAL)]
+    with ui.panel("Finished paper trades", "", key="paper_done", sub="EXPIRED / CANCELLED orders never filled and do not count in the results"):
+        if done.empty:
+            ui.html_block("<div class='mut'>None yet.</div>")
+        else:
+            v = done[["id", "symbol", "setup", "status", "entry_date", "entry", "exit_date", "exit", "exit_reason", "r_multiple", "pnl",
+                      "regime_state"]].rename(columns={"r_multiple": "R", "pnl": "P&L", "regime_state": "market"})
+            ui.table(v, fmts={"status": lambda x, r: ui.tag(x, PAPER_COLOR.get(x)), "R": lambda x, r: ui.updown(x, 2, False),
+                              "P&L": lambda x, r: ui.updown(x, 0, False), "exit_reason": lambda x, r: f"<span class='mut'>{ui.esc(x or '')}</span>"},
+                     numeric={"entry", "exit", "R", "P&L"}, height=360)
+    with st.expander("How paper trades are played out"):
+        st.markdown(paper.RULES_MD)
+    c = st.columns([2, 1, 3])
+    pick = c[0].selectbox("Delete a paper trade", T["id"].tolist(), key="paper_del_pick",
+                          format_func=lambda i: f"#{i} {T.set_index('id').loc[i, 'symbol']} ({T.set_index('id').loc[i, 'status']})")
+    if c[1].button("DELETE", key="paper_del"):
+        paper.delete(int(pick))
+        st.rerun()
+    st.download_button("EXPORT PAPER TRADES CSV", T.to_csv(index=False), "paper_trades.csv", "text/csv", key="paper_exp")
+
+
 def render() -> None:
     ui.page_header('Review', 'Backtest & Journal', 'Which setups and market conditions actually pay you?')
-    t1, t2, t3 = st.tabs(["BACKTEST", "TRADE JOURNAL", "V2 QUANT LAB & JOURNAL"])
+    t0, t1, t2, t3 = st.tabs(["PAPER TRADES", "BACKTEST", "TRADE JOURNAL", "V2 QUANT LAB & JOURNAL"])
+    with t0:
+        _paper()
     with t1:
         _backtest()
     with t2:

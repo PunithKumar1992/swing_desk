@@ -128,6 +128,12 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
 CREATE TABLE IF NOT EXISTS backtest_trades (
     run_id TEXT, symbol TEXT, entry_date TEXT, exit_date TEXT, entry REAL, exit REAL, stop REAL,
     r_multiple REAL, pnl_pct REAL, exit_reason TEXT, regime TEXT, sector TEXT, cap_bucket TEXT);
+CREATE TABLE IF NOT EXISTS paper_trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT, setup TEXT, kind TEXT, plan_date TEXT, created_at TEXT,
+    plan_entry REAL, max_buy REAL, stop REAL, t1 REAL, t2 REAL, qty INTEGER, valid_sessions INTEGER,
+    regime_state TEXT, verdict TEXT, score REAL, status TEXT, entry_date TEXT, entry REAL, exit_date TEXT, exit REAL,
+    exit_reason TEXT, r_multiple REAL, pnl REAL, t1_hit INTEGER DEFAULT 0, cur_stop REAL, last_close REAL, notes TEXT,
+    updated_at TEXT);
 """
 
 

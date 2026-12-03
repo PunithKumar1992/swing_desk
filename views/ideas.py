@@ -339,6 +339,14 @@ def _add_watch(i: dict) -> None:
     st.toast(f"{i['symbol']} saved to your watchlist ({tier}) with its levels", icon=":material/bookmark_added:")
 
 
+def _add_paper(i: dict) -> None:
+    from swingdesk.engines import paper
+    day = data.screen_dates()[0]
+    rg = data.regime_row(day)
+    ok, msg = paper.add(i, day, rg["state"] if rg is not None else "GREEN")
+    st.toast(msg, icon=":material/edit_note:" if ok else ":material/info:")
+
+
 def _portfolio_fit(capital: float) -> dict:
     tr = data.uq("SELECT symbol, entry, stop, qty, sector FROM trades WHERE exit_date IS NULL OR exit_date = ''")
     if tr.empty:
@@ -432,6 +440,10 @@ def _card(n: int, i: dict, hist: dict, mult: float, symbols: list[str], port: di
                 ui.html_block(f"<div style='font-size:12px;margin-top:6px;color:{fit_col}'>Portfolio fit: "
                               f"{ui.esc(i.get('sector') or 'Unknown')} {sc}/{port['max_sec']} open · "
                               f"portfolio heat {port['heat_pct']:.1f}% / {port['heat_lim']:.0f}%</div>")
+            st.button("Paper trade this plan (practice, no money)", key=f"ipt_{kp}_{i['symbol']}", on_click=_add_paper, args=(i,),
+                      width="stretch", icon=":material/edit_note:", type="primary" if i["verdict"] == "PAPER" else "secondary",
+                      help="The app saves this plan and checks it against each new day's prices. "
+                           "Results appear in Backtest & Journal → PAPER TRADES.")
             b = st.columns(3)
             b[0].button("Save to watchlist", key=f"iw_{kp}_{i['symbol']}", on_click=_add_watch, args=(i,), width="stretch",
                         icon=":material/bookmark_add:")
