@@ -163,7 +163,7 @@ def run(con: duckdb.DuckDBPyConnection, p: BTParams) -> dict:
         ORDER BY s.date, s.score DESC""", [p.screen_id, p.start, p.start, p.end, p.end, p.min_score]).df()
     rng = con.execute("SELECT min(date), max(date) FROM screen_results WHERE screen_id = ?", [p.screen_id]).fetchall()[0]
     base = {"params": asdict(p), "range": [str(rng[0]), str(rng[1])], "trades": pd.DataFrame(), "stats": {},
-            "equity": pd.DataFrame(), "breakdowns": {}}
+            "equity": pd.DataFrame(), "breakdowns": {}, "calibration": {}}
     if sig.empty:
         return base
     sc = BY_ID[p.screen_id]
@@ -209,8 +209,57 @@ def run(con: duckdb.DuckDBPyConnection, p: BTParams) -> dict:
     T = pd.DataFrame(taken).drop(columns=["Index"], errors="ignore")
     stats, eq = _stats(T, p.risk_per_trade_pct)
     br = {k: _group_stats(T, k) for k in ("regime", "sector", "cap_bucket", "exit_reason")}
-    base.update(trades=T, stats=stats, equity=eq, breakdowns=br)
+    # Calibrate on every simulated signal, not only those that fit max_open: the capacity filter keeps the top scores on busy days.
+    base.update(trades=T, stats=stats, equity=eq, breakdowns=br, calibration=score_calibration(C))
     return base
+
+
+def score_calibration(T: pd.DataFrame, bins: int = 5, min_trades: int = 50, n_boot: int = 1000) -> dict:
+    """Does a higher setup score lead to better trades? Splits trades into equal-count score bands (lowest first)
+    and reports expectancy with a 90% bootstrap CI per band, plus two Spearman rank correlations:
+    trade-level (score vs R) and band-level (band order vs band expectancy).
+    Verdict: PREDICTIVE when band expectancy rises with score (band rho >= 0.7, top band beats bottom) and the trade-level
+    rho is significantly positive; INVERTED for the mirror case; NOT PREDICTIVE otherwise; INSUFFICIENT below `min_trades`
+    or with too few distinct scores."""
+    out = {"verdict": "INSUFFICIENT", "n": int(len(T)), "bins": bins, "table": pd.DataFrame(),
+           "rho_trades": None, "rho_bands": None, "spread_r": None}
+    if T.empty or "score" not in T or "r_multiple" not in T:
+        return out
+    D = T[["score", "r_multiple"]].dropna()
+    out["n"] = int(len(D))
+    if len(D) < min_trades or D["score"].nunique() < bins:
+        return out
+    # Rank first so tied scores still split into equal-count bands; band 1 = lowest scores.
+    D = D.assign(band=pd.qcut(D["score"].rank(method="first"), bins, labels=False) + 1)
+    rng = np.random.default_rng(0)
+    rows = []
+    for b, g in D.groupby("band"):
+        r = g["r_multiple"].to_numpy(float)
+        boot = rng.choice(r, size=(n_boot, len(r)), replace=True).mean(axis=1)
+        rows.append({"band": int(b), "score_lo": round(g["score"].min(), 1), "score_hi": round(g["score"].max(), 1),
+                     "trades": len(r), "win_rate": round((r > 0).mean() * 100, 1), "expectancy_r": round(r.mean(), 3),
+                     "ci_lo": round(float(np.percentile(boot, 5)), 3), "ci_hi": round(float(np.percentile(boot, 95)), 3),
+                     "total_r": round(r.sum(), 2)})
+    tab = pd.DataFrame(rows)
+    rho_t = D["score"].rank().corr(D["r_multiple"].rank())
+    rho_b = tab["band"].corr(tab["expectancy_r"].rank())
+    spread = tab["expectancy_r"].iloc[-1] - tab["expectancy_r"].iloc[0]
+    # Large-sample test of Spearman rho = 0 (one-sided ~95%): |rho| * sqrt(n - 1) > 1.645.
+    # Repeat signals on the same stock are not independent, so treat this as a floor, not proof.
+    rho_crit = 1.645 / np.sqrt(len(D) - 1)
+    if rho_b >= 0.7 and spread > 0 and rho_t > rho_crit:
+        verdict = "PREDICTIVE"
+    elif rho_b <= -0.7 and spread < 0 and rho_t < -rho_crit:
+        verdict = "INVERTED"
+    else:
+        verdict = "NOT PREDICTIVE"
+
+    def num(v):  # constant columns give a NaN correlation
+        return None if pd.isna(v) else round(float(v), 3)
+
+    out.update(verdict=verdict, table=tab, rho_trades=num(rho_t), rho_bands=num(rho_b), spread_r=num(spread),
+               rho_crit=round(float(rho_crit), 3))
+    return out
 
 
 def _stats(T: pd.DataFrame, risk_pct: float) -> tuple[dict, pd.DataFrame]:

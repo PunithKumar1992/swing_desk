@@ -153,3 +153,37 @@ def test_sequence_tagger_finds_breakout_and_stores_rows():
     assert SE.compute_sequences(con) == len(seq)
     assert SE.compute_sequences(con) == len(seq)  # idempotent: replaces, never duplicates
     assert con.execute("SELECT count(*) FROM setup_sequence").fetchall()[0][0] == len(seq)
+
+
+def _cal_trades(slope: float, n: int = 200, seed: int = 1) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    score = rng.uniform(40, 95, n).round(1)
+    r = slope * (score - 67.5) / 27.5 + rng.normal(0, 0.3, n)
+    return pd.DataFrame({"score": score, "r_multiple": r})
+
+
+def test_score_calibration_verdicts():
+    up = backtest.score_calibration(_cal_trades(1.0))
+    assert up["verdict"] == "PREDICTIVE" and up["rho_trades"] > 0 and up["spread_r"] > 0
+    tab = up["table"]
+    assert list(tab["band"]) == [1, 2, 3, 4, 5] and tab["trades"].sum() == 200
+    assert (tab["score_lo"].diff().dropna() >= 0).all() and (tab["ci_lo"] <= tab["expectancy_r"]).all()
+    assert backtest.score_calibration(_cal_trades(-1.0))["verdict"] == "INVERTED"
+    flat = _cal_trades(0.0).assign(r_multiple=np.tile([1.0, -1.0], 100))
+    assert backtest.score_calibration(flat)["verdict"] == "NOT PREDICTIVE"
+
+
+def test_score_calibration_insufficient():
+    assert backtest.score_calibration(_cal_trades(1.0, n=30))["verdict"] == "INSUFFICIENT"
+    same = pd.DataFrame({"score": [70.0] * 100, "r_multiple": np.linspace(-1, 2, 100)})
+    assert backtest.score_calibration(same)["verdict"] == "INSUFFICIENT"
+    assert backtest.score_calibration(pd.DataFrame())["verdict"] == "INSUFFICIENT"
+
+
+def test_score_calibration_needs_significant_rho():
+    # Bands happen to line up, but 60 noisy trades cannot show a real score effect.
+    rng = np.random.default_rng(4)
+    T = pd.DataFrame({"score": np.arange(60, dtype=float),
+                      "r_multiple": np.repeat([-0.5, -0.4, -0.3, -0.2, -0.1], 12) + rng.normal(0, 1, 60)})
+    cal = backtest.score_calibration(T)
+    assert cal["rho_bands"] >= 0.7 and cal["spread_r"] > 0 and cal["rho_trades"] < cal["rho_crit"] and cal["verdict"] == "NOT PREDICTIVE"

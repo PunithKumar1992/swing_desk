@@ -27,6 +27,39 @@ def _stats_tiles(s: dict) -> None:
     ], cols=6)
 
 
+_CAL_TEXT = {
+    "PREDICTIVE": ("green", "Higher scores led to better trades. Ranking by score and using a min-score filter are supported by this run."),
+    "NOT PREDICTIVE": ("yellow", "Expectancy does not rise steadily with score. The score is not ranking these trades; "
+                                 "a min-score filter mostly removes trades at random."),
+    "INVERTED": ("red", "Lower scores did better than higher scores. The score weights work against this screener."),
+    "INSUFFICIENT": ("mut", "Too few trades (or too few distinct scores) to judge. Widen the date range or lower the min score."),
+}
+
+
+def _calibration(cal: dict, min_score_used: float = 0) -> None:
+    """Score calibration: expectancy by equal-count score band, lowest band first."""
+    v = cal.get("verdict", "INSUFFICIENT")
+    color, text = _CAL_TEXT[v]
+    col = C.get(color, C["amber"]) if color != "mut" else None
+    head = f"<b style='color:{col}'>{v}</b>" if col else f"<b>{v}</b>"
+    rho = lambda x: "–" if x is None else f"{x:+.2f}"  # noqa: E731
+    ui.html_block(f"<div>{head} · {text}</div><div class='mut'>n={cal.get('n', 0)} simulated signals (before the max-open limit) in {cal.get('bins', 5)} equal-count bands · "
+                  f"Spearman score↔R {rho(cal.get('rho_trades'))} (needs ±{ui.fmt(cal.get('rho_crit'), 3)}) ·band order↔expectancy {rho(cal.get('rho_bands'))} · "
+                  f"top − bottom band {ui.fmt(cal.get('spread_r'), 2, sign=True)}R</div>")
+    if min_score_used:
+        ui.html_block(f"<div class='mut'>Min score {min_score_used:g} is on, so only part of the score range is tested. "
+                      f"Set it to 0 for a full calibration.</div>")
+    tab = cal.get("table")
+    if tab is None or tab.empty:
+        return
+    tab = tab.assign(band=tab["band"].map(lambda b: f"B{b}" + (" (low)" if b == 1 else " (high)" if b == tab["band"].max() else "")))
+    ui.table(tab, fmts={"expectancy_r": lambda v, r: ui.updown(v, 3, False), "ci_lo": lambda v, r: ui.updown(v, 2, False),
+                        "ci_hi": lambda v, r: ui.updown(v, 2, False), "total_r": lambda v, r: ui.updown(v, 1, False)},
+             numeric={"score_lo", "score_hi", "trades", "win_rate", "expectancy_r", "ci_lo", "ci_hi", "total_r"})
+    ui.html_block("<div class='mut'>ci_lo / ci_hi: 90% bootstrap interval of each band's expectancy. "
+                  "Bands whose intervals overlap heavily are not reliably different.</div>")
+
+
 def _backtest() -> None:
     rng = data.q("SELECT min(date) lo, max(date) hi FROM screen_results").iloc[0]
     if pd.isna(rng["lo"]):
@@ -72,12 +105,14 @@ def _backtest() -> None:
                             width="stretch", config=charts.CONFIG)
         with c2:
             st.plotly_chart(charts.histogram(res["trades"]["r_multiple"], 280), width="stretch", config=charts.CONFIG)
-        tabs = st.tabs(["By regime", "By sector", "By cap bucket", "By exit reason", "Trades"])
-        for t, k in zip(tabs[:4], ["regime", "sector", "cap_bucket", "exit_reason"]):
+        tabs = st.tabs(["By score band", "By regime", "By sector", "By cap bucket", "By exit reason", "Trades"])
+        with tabs[0]:
+            _calibration(res.get("calibration") or {}, min_score_used=res["params"].get("min_score", 0))
+        for t, k in zip(tabs[1:5], ["regime", "sector", "cap_bucket", "exit_reason"]):
             with t:
                 ui.table(res["breakdowns"][k], fmts={"expectancy_r": lambda v, r: ui.updown(v, 2, False), "total_r": lambda v, r: ui.updown(v, 1, False)},
                          numeric={"trades", "win_rate", "expectancy_r", "total_r"})
-        with tabs[4]:
+        with tabs[5]:
             T = res["trades"]
             st.dataframe(T[["symbol", "signal_date", "entry_date", "exit_date", "entry", "stop", "exit", "r_multiple", "pnl_pct", "exit_reason",
                             "bars", "regime", "sector", "cap_bucket", "score"]], hide_index=True, width="stretch", height=360,
