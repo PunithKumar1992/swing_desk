@@ -1,0 +1,28 @@
+[theme]
+base = "dark"
+primaryColor = "#F5A524"
+backgroundColor = "#0B0F17"
+secondaryBackgroundColor = "#121826"
+textColor = "#E7EBF3"
+font = "Inter, sans-serif"
+codeFont = "JetBrains Mono, monospace"
+baseRadius = "medium"
+borderColor = "#232D40"
+showWidgetBorder = true
+linkColor = "#F5A524"
+
+[theme.sidebar]
+backgroundColor = "#0E1320"
+secondaryBackgroundColor = "#121826"
+
+[server]
+headless = true
+runOnSave = false
+port = 8501
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = true

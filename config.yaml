@@ -1,0 +1,400 @@
+# SwingDesk configuration. Every threshold lives here; the code never hard-codes numbers.
+# Edit by hand or from the Data page (8) settings editor.
+
+paths:
+  db: data/swing.duckdb          # market data + computed tables (written by update.py)
+  user_db: data/user.sqlite      # watchlist, trades, notes, backtests (written by the app)
+  raw: data/raw
+  exports: data/exports
+  backups: data/backups
+  adj_overrides: data/adj_overrides.csv
+  sector_overrides: data/sector_overrides.csv
+  fundamentals_dir: data/fundamentals
+
+data:
+  history_years: 5
+  request_delay_sec: 1.5
+  max_retries: 3
+  timeout_sec: 30
+  series: [EQ, BE]
+  publish_retry_minutes: 15      # update.py waits this long between tries when today's file is not out
+  publish_max_wait_hours: 4
+  fno_backfill_days: 60
+  indicator_lookback_days: 420   # bars of history used when computing new dates incrementally
+  history_screen_days: 250       # screeners are stored for this many past days (backtests, leader health)
+  history_interest_days: 120
+  backup_every_days: 7
+  use_yfinance_sector_fallback: true    # one call per liquid unmapped symbol, cached in data/raw/universe
+  yfinance_sector_max: 600
+  fundamentals_max_symbols: 600         # weekly refresh, liquid stocks first
+  fundamentals_refresh_days: 7
+
+sources:
+  nse_home: https://www.nseindia.com
+  bhavcopy: https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv
+  fno_bhavcopy: https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{yyyymmdd}_F_0000.csv.zip
+  participant_oi: https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_{ddmmyyyy}.csv
+  bulk_deals: https://nsearchives.nseindia.com/content/equities/bulk.csv
+  block_deals: https://nsearchives.nseindia.com/content/equities/block.csv
+  fii_dii: https://www.nseindia.com/api/fiidiiTradeReact
+  equity_list: https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv
+  event_calendar: https://www.nseindia.com/api/event-calendar
+  index_list: https://nsearchives.nseindia.com/content/indices/{file}
+  index_close_all: https://nsearchives.nseindia.com/content/indices/ind_close_all_{ddmmyyyy}.csv
+  cap_lists:
+    large: ind_nifty100list.csv
+    mid: ind_niftymidcap150list.csv
+    small: ind_niftysmallcap250list.csv
+  total_market_list: ind_niftytotalmarket_list.csv
+  breadth_indices:
+    NIFTY 50: ind_nifty50list.csv
+    NIFTY NEXT 50: ind_niftynext50list.csv
+    NIFTY 500: ind_nifty500list.csv
+    MIDCAP 150: ind_niftymidcap150list.csv
+    SMALLCAP 250: ind_niftysmallcap250list.csv
+    NIFTY BANK: ind_niftybanklist.csv
+    NIFTY IT: ind_niftyitlist.csv
+    NIFTY PHARMA: ind_niftypharmalist.csv
+    NIFTY AUTO: ind_niftyautolist.csv
+    NIFTY METAL: ind_niftymetallist.csv
+    NIFTY FMCG: ind_niftyfmcglist.csv
+
+indices:                         # name -> [NSE "Index Name" in ind_close_all, yfinance ticker (fallback)]
+  NIFTY 50: [Nifty 50, ^NSEI]
+  NIFTY 500: [Nifty 500, ^CRSLDX]
+  NIFTY BANK: [Nifty Bank, ^NSEBANK]
+  INDIA VIX: [India VIX, ^INDIAVIX]
+  NIFTY MIDCAP 100: [NIFTY Midcap 100, ^CNXMIDCAP]
+  NIFTY IT: [Nifty IT, ^CNXIT]
+benchmark: NIFTY 500
+
+liquidity:
+  min_price: 30
+  min_turnover_20d_cr: 1.0       # Rs crore
+  min_avg_volume_50d: 200000
+  use_volume_floor: false        # the 200K share rule; off = turnover is the main test
+  min_trading_days_60: 55
+  max_circuit_days_20: 3
+  exclude_surveillance: true
+  min_history_days: 126
+
+adjustments:
+  ratio_tolerance: 0.005
+  use_nse_feed: true          # NSE corporate-actions feed (bonus / split / consolidation)
+  min_prevclose_move: 0.25    # PREV_CLOSE method only for big moves (the bhavcopy rarely adjusts it)
+  min_factor: 0.05
+  max_factor: 20
+
+rs:
+  weights: {r63: 2, r126: 1, r189: 1, r252: 1}
+  leader_min: 80
+  min_days: 126
+
+extension:
+  defaults:                      # Pine-script fallbacks: s1, s2, s3 in ATR units
+    ema10: [0.93, 1.81, 2.69]
+    ema21: [1.45, 2.81, 4.17]
+    sma50: [2.5, 5.0, 7.5]
+    sma200: [5.42, 10.72, 16.02]
+  composite_weights: {ema10: 1.0, ema21: 1.5, sma50: 2.5, sma200: 0.5}
+  percentiles: [68.3, 95.4, 99.7]
+  min_samples: 500
+  heat_overheated: 8
+  heat_hot: 5
+  heat_warm: 2
+
+stage:
+  sma200_rising_days: 22
+  min_above_52w_low_pct: 30
+  max_below_52w_high_pct: 25
+  min_rs: 70
+  stage3_lookback: 60
+
+regime:
+  green_min: 75
+  yellow_min: 55
+  orange_min: 35
+  risk_mult: {green: 1.0, yellow: 0.5, orange: 0.25, red: 0.0}
+  distribution_drop_pct: 0.2
+  distribution_window: 25
+  breakout_rvol: 1.4
+  leader_min_samples: 10
+  ftd_min_gain_pct: 1.25
+
+sectors:
+  min_liquid_members: 5
+  ret_clip: 0.20
+  rrg_sma: 50
+  rrg_momentum_lag: 10
+  sudden_turnover_ratio: 1.5
+  sudden_adv_pct: 65
+  sudden_min_wakeups: 3
+  sudden_min_wake_share: 0.10
+  interest_weights: {turnover_ratio: 0.30, adv_pct: 0.20, wake_count: 0.25, deliv_chg: 0.10, rs_momentum: 0.15}
+
+radar:
+  dormancy_lookback: 15
+  dormant_prior_window: 60
+  dormant_vol_ratio: 0.70
+  dormant_max_rvol: 1.8
+  dormant_max_range_pct: 18
+  awake_min_rvol: 2.5
+  awake_min_turnover_x: 3.0
+  awake_min_range_atr: 1.5
+  awake_min_move_pct: 2.0
+  awake_min_deliv_ratio: 2.0
+  small_build_rvol: [1.5, 2.5]
+  small_build_deliv_pts: 10
+  small_build_days: 3
+  small_build_near_high_pct: 5
+  big_min_rvol: 2.0
+  big_ticket_ratio: 1.5
+  big_deliv_pct: 40
+  big_deliv_ratio: 2.0
+  retail_ticket_ratio: 1.0
+  retail_deliv_pct: 30
+  oi_change_pct: 5
+  cluster_min: 3
+
+screens:
+  max_sig50_for_longs: 2
+  fresh_breakout_days: 5
+  s1_mode: improved
+  s1_min_ret63_pct: 30
+  s1_min_rs: 85
+  s1_min_vol10: 200000
+  s2_mode: improved
+  s2_prior_drawdown_pct: 20
+  s2_below50_share: 0.6
+  s2_base_range_pct: 20
+  s2_min_rvol: 1.5
+  s2_close_pos: 0.7
+  s2_max_above_sma50_pct: 15
+  s2_min_rs: 50
+  s3_mode: improved
+  s3_min_rvol: 2.0
+  s3_min_turnover_cr: 5
+  s3_min_rs: 80
+  s3_same_session: false
+  s4_min_rs: 80
+  s5_min_contractions: 2
+  s5_first_depth_max_pct: 35
+  s5_last_depth_max_pct: 10
+  s5_depth_slack: 0.10
+  s5_prior_run_pct: 30
+  s5_dryup_ratio: 0.8
+  s5_dryup_day_ratio: 0.5
+  s5_tight_range_pct: 4
+  s5_pivot_distance_pct: 5
+  s5_max_risk_pct: 10
+  s5_min_reversal_pct: 3
+  s5_reversal_atr_mult: 1.5
+  s6_lookback_down_vol: 10
+  s6_support_pct: 2
+  s6_max_sig21: 1.5
+  s6_min_rs: 60
+  s7_min_rvol: 1.4
+  s7_close_pos: 0.6
+  s7_min_rs: 80
+  s9_min_turnover_cr: 10
+  s9_min_atr_pct: 2
+  s9_max_rs: 30
+  s10_max_sig50: -2
+  s10_min_rs: 40
+  s10_min_rvol: 1.2
+  s11_max_listing_days: 252
+  s11_min_days: 5
+  s11_base_bars: [5, 40]
+  s11_max_depth_pct: 30
+  s11_max_from_pivot_pct: 12
+  s12_min_rs: 70
+  s12_above_share: 0.8
+  s12_near_ema_pct: 3
+  s12_max_range_pct: 12
+  s13_min_gap_pct: 5
+  s13_min_rvol: 3
+  s13_min_turnover_cr: 5
+  s13_max_prior_run_pct: 100
+  s14_min_days: 3            # breakout must be at least this many bars old
+  s14_max_days: 15           # ...and no older than this
+  s14_min_run_pct: 2         # after breaking out, price must have gone at least this far above the pivot
+  s14_zone_above_pct: 3      # the candle's low must reach within this % above the pivot...
+  s14_zone_below_pct: 3      # ...and not undercut it by more than this %
+  s14_close_below_pct: 1     # the candle must close no more than this % under the pivot
+  s14_fail_pct: 5            # any close more than this % under the pivot in the last 5 bars = failed breakout
+  s14_max_vol5_ratio: 1.1    # quiet pullback: 5-day volume vs 50-day average
+  s14_min_rs: 80
+  s14_stop_atr_buf: 0.5      # stop = candle low minus this many ATRs
+  near_pivot_pct: 3
+
+scoring:
+  weights: {rs: 30, trend: 15, pattern: 20, volume: 15, sector: 10, regime: 10}
+  yellow_min_rs: 85
+  yellow_min_score: 75
+
+risk:
+  capital: 1000000
+  base_risk_pct: 1.0
+  position_cap_pct: 20
+  liquidity_cap_pct_of_adv: 1.0
+  heat_limit_pct: 6
+  max_per_sector: 3
+  max_sector_pct: 30
+  atr_stop_mult: 1.5
+  costs: {delivery_pct: 0.25, intraday_pct: 0.05}   # placeholder, verify current rates
+
+backtest:
+  slippage_pct: {large: 0.1, mid: 0.2, small: 0.3, micro: 0.6}
+  time_stop_days: 15
+  r_target: 3
+  max_open: 10
+  risk_per_trade_pct: 1.0
+
+scanboard:
+  universe: nifty500        # nifty500 | liquid (all liquid NSE stocks, slower)
+  nightly: true             # re-scan after each daily update
+
+report:
+  top_n: 20
+  telegram_enabled: false
+  telegram_token: ""
+  telegram_chat_id: ""
+
+# ---------------------------------------------------------------- SwingDesk V2 (mentor playbook + quant layer)
+# Values marked A are assumptions from the V2 blueprint (Part 2.3) - confirm them with your mentor's rules.
+v2:
+  mentor:
+    min_price: 30
+    min_avg_vol_30d: 200000
+    scan_min_change_pct: 3.0
+    scan_min_rvol: 3.0
+    dot_move_pct: 5.0
+    dot_min_volume: 500000
+    dot_turnover_cr: 5.0          # A
+    dot_recency: [[30, 1.0], [60, 0.7], [90, 0.5]]
+    low_lookback_days: 84
+    fast_min_up_from_low_pct: 30
+    fast_full_up_from_low_pct: 35
+    swing_lookback: 40
+    pullback_a: 20
+    pullback_b: 25
+    pullback_c: 30
+    red_dot_move_pct: 4.0         # A
+    red_dot_min_volume: 500000    # A
+    updown_ratio_a: 1.2
+    updown_ratio_b: 1.0
+  swing:
+    lookback_sessions: 500
+    min_leg_pct: 15
+    reversal_min_pct: 10
+    reversal_atr_mult: 3
+    min_swings: 4
+  quality:
+    fast_min_speed_gain_pct: 25
+    slow_gain_pct: 20
+    trend_window: 90
+    hurst_window: 126
+  gate:
+    index_names: ["NIFTY 500", "NIFTY 50"]
+    ma_len: 20
+    ll_window: 10
+    nh_window: 21
+    nh_trend_days: 10
+    nh_trend_pct: 15
+    event_lookahead: 2
+    risk_mult: {GREEN: 1.0, AMBER: 0.5, RED: 0.25}
+    target_mult: {GREEN: 1.0, AMBER: 0.75, RED: 0.5}
+    max_new_entries: {GREEN: 4, AMBER: 2, RED: 1}
+    min_grade: {GREEN: B, AMBER: B, RED: A}
+  geo:
+    weights: {vix: 25, brent: 15, gold: 10, usdinr: 15, us10y: 10, fii: 15, drawdown: 10}
+    downgrade_at: 70
+    block_at: 85
+  focus:
+    remove_drop_pct: 25
+    grade_d_days: 5
+    min_fast_score: 60
+    archive_days: 90
+    theme_boost_min_count: 3
+  setup:
+    min_tightness: 70
+    contraction_ratio_max: 0.40
+    late_window: 4
+    late_gain_pct: 12
+    late_gain_hard_pct: 15
+    rest_leg_pct: 50
+    rest_days: 40            # A
+    rest_days_big: 50        # A
+    rest_big_leg_pct: 100    # A
+    reclaim_lookback: 15
+    retest_pivot_tol_pct: 3
+  entry:
+    mode: order_plan          # order_plan | confirmation
+    tick: 0.05                # A
+    order_cap_pct: 1.0        # A
+    open_low_tol_pct: 0.05    # A
+    max_gap_pct: 6            # A (the cap also blocks big gaps)
+    confirm_rvol: 1.2         # A (daily stand-in for first-5-minute volume)
+    confirm_close_loc: 0.6    # A (confirmation mode: close in upper 40 percent)
+    extra_watch_names: 3
+    first5_min_pct: 10        # backlog live checker only
+    first5_strong_pct: 12     # backlog live checker only
+  manage:
+    stop_mode: lod            # lod | atr | setup
+    stop_pref_pct: 3.0
+    stop_max_pct: 5.0
+    be_trigger_pct: 7.5
+    trail_ma: 20
+    trail_ma_stretched: 10
+    trail_buffer_pct: 0.5     # A
+    stretch_ext_pct: 20       # A
+    stretch_gain_pct: 30      # A
+    partial_sell_pct: 60
+    exit_zone_default: [40, 50]
+    cap_gain_pct: 50
+    cap_gain_large_pct: 25
+    time_stop_days: 0         # 0 = off
+    pyramid_risk_cap_mult: 1.0
+    max_reentries: 2
+  discipline:
+    scratch_r: 0.1
+    halve_after: 4
+    pause_after: 8
+    pause_sessions: 10
+    recover_wins: 2
+    warn_win_streak: 6
+    override_min_chars: 10
+    override_penalty: 15
+    rule_break_penalty: 10
+  unified:
+    weights: {quality: 0.30, tightness: 0.25, fast: 0.15, list_theme: 0.10, factor: 0.10, liquidity_flow: 0.10}
+    state_mult: {GREEN: 1.0, AMBER: 0.9, RED: 0.75}
+    slow_penalty: 15
+    theme_boost: 5
+    resetup_bonus: 8
+    ref_expectancy_r: 0.30
+  quant:
+    min_n: 30
+    prior_expectancy_r: 0.0
+    kelly_fraction: 0.25
+    max_edge_mult: 1.25
+    winner_keep: 0.80
+    bootstrap_resamples: 2000
+    wf_train_months: 12
+    wf_test_months: 3
+    mc_paths: 5000
+    mc_trades: 100
+    mc_block: 1
+  analog:
+    k: 10
+    min_history: 200
+    exclude_same_stock_days: 30
+  replay:
+    sessions: 750
+  backtest:
+    survivorship_haircut_r: 0.05
+  alerts:
+    telegram_token: ""
+    chat_id: ""
+  import:
+    aliases: {symbol: [symbol, tradingsymbol], date: [trade_date, date], qty: [quantity, qty], price: [price], side: [trade_type, side], order_id: [order_id, trade_id]}

@@ -1,0 +1,71 @@
+name: Daily SwingDesk Data Update
+
+on:
+  schedule:
+    # 8:00 PM IST (14:30 UTC) Monday-Friday: full EOD bhavcopy + engines
+    - cron: "30 14 * * 1-5"
+    # 8:00 AM IST (02:30 UTC) Monday-Friday: morning global cues refresh
+    - cron: "30 2 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Update mode (eod or cues-only)"
+        required: false
+        default: "eod"
+        type: choice
+        options:
+          - eod
+          - cues-only
+
+permissions:
+  contents: write
+
+jobs:
+  update-data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download existing swing.duckdb from latest-data release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p data
+          if gh release view latest-data >/dev/null 2>&1; then
+            gh release download latest-data -p "swing.duckdb" -D data --clobber || true
+          else
+            gh release create latest-data --title "Latest Market Data" --notes "Automated SwingDesk DuckDB snapshot"
+          fi
+
+      - name: Run SwingDesk update
+        run: |
+          if [ "${{ github.event.inputs.mode }}" = "cues-only" ] || [ "${{ github.event.schedule }}" = "30 2 * * 1-5" ]; then
+            python update.py --cues-only
+          else
+            python update.py
+          fi
+
+      - name: Upload updated swing.duckdb to latest-data release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f data/swing.duckdb ]; then
+            gh release upload latest-data data/swing.duckdb --clobber
+          else
+            echo "data/swing.duckdb not found, skipping upload"
+            exit 1
+          fi

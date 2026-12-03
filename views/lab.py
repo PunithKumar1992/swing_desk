@@ -1,0 +1,190 @@
+"""7) Lab - backtests and the trade journal."""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+
+import pandas as pd
+import streamlit as st
+
+from swingdesk.core import db
+from swingdesk.engines import backtest, metrics
+from swingdesk.engines.screeners import BY_ID, SCREENS
+from ui import charts, components as ui, data
+from ui.theme import C
+
+
+def _stats_tiles(s: dict) -> None:
+    ui.tiles([
+        ui.tile("Trades", f"{s.get('trades', 0)}", f"avg {s.get('avg_bars', '–')} bars"),
+        ui.tile("Win rate", ui.fmt(s.get("win_rate"), 1, pct=True), f"avg win {ui.fmt(s.get('avg_win_r'), 2)}R · loss {ui.fmt(s.get('avg_loss_r'), 2)}R",
+                C["green"] if (s.get("win_rate") or 0) >= 45 else C["yellow"]),
+        ui.tile("Expectancy", f"{ui.fmt(s.get('expectancy_r'), 3)}R", f"total {ui.fmt(s.get('total_r'), 1)}R",
+                C["green"] if (s.get("expectancy_r") or 0) > 0 else C["red"]),
+        ui.tile("Profit factor", ui.fmt(s.get("profit_factor"), 2), "gross win / gross loss"),
+        ui.tile("Max drawdown", ui.fmt(s.get("max_drawdown_pct"), 1, pct=True), "on R-based equity", C["red"]),
+        ui.tile("CAGR", ui.fmt(s.get("cagr_pct"), 1, pct=True), "compounded risk per trade", C["yellow"]),
+    ], cols=6)
+
+
+def _backtest() -> None:
+    rng = data.q("SELECT min(date) lo, max(date) hi FROM screen_results").iloc[0]
+    if pd.isna(rng["lo"]):
+        ui.empty("No stored screener history yet.")
+        return
+    with ui.panel("Backtest", "LABX BT"):
+        with st.form("bt_form"):
+            c = st.columns(6)
+            sid = c[0].selectbox("Screener", [s.id for s in SCREENS], index=6, format_func=lambda s: f"{s} {BY_ID[s].name}")
+            start = c[1].date_input("From", pd.Timestamp(rng["lo"]).date(), min_value=pd.Timestamp(rng["lo"]).date(), max_value=pd.Timestamp(rng["hi"]).date())
+            end = c[2].date_input("To", pd.Timestamp(rng["hi"]).date(), min_value=pd.Timestamp(rng["lo"]).date(), max_value=pd.Timestamp(rng["hi"]).date())
+            entry = c[3].selectbox("Entry", ["next_open", "trigger", "order_plan"], format_func=lambda x: {"next_open": "Next day open", "trigger": "Next day trigger above pivot", "order_plan": "V2 order plan (buy-stop + cap)"}[x])
+            trail = c[4].selectbox("Trailing exit", ["ema21", "ema10", "none", "ladder"], format_func=lambda x: {"ema21": "Close < EMA21", "ema10": "Close < EMA10", "none": "None", "ladder": "V2 exit ladder"}[x])
+            min_score = c[5].number_input("Min score", 0.0, 100.0, 0.0, 5.0)
+            c = st.columns(6)
+            tstop = c[0].number_input("Time stop (days, 0=off)", 0, 200, 15)
+            rt = c[1].number_input("R target (0=off)", 0.0, 20.0, 3.0, 0.5)
+            max_open = c[2].number_input("Max open positions", 1, 100, 10)
+            slip = c[3].number_input("Slippage x (cap table)", 0.0, 10.0, 1.0, 0.25)
+            cost = c[4].number_input("Round-trip cost %", 0.0, 5.0, 0.25, 0.05)
+            gate = c[5].toggle("Regime gate", True)
+            go = st.form_submit_button("RUN BACKTEST", type="primary")
+        if go:
+            p = backtest.BTParams(screen_id=sid, start=start, end=end, entry=entry, trail="ema21" if trail == "ladder" else trail,
+                                  exit_mode="ladder" if trail == "ladder" else "v1", time_stop=int(tstop), r_target=float(rt),
+                                  max_open=int(max_open), regime_gate=gate, min_score=float(min_score), slippage_mult=float(slip), cost_pct=float(cost))
+            with st.spinner("Simulating…"), db.market(read_only=True) as con:
+                st.session_state["bt_result"] = backtest.run(con, p)
+        res = st.session_state.get("bt_result")
+        if not res:
+            ui.html_block("<div class='mut'>Pick a screener and run. Signals come from stored screen_results (point-in-time, no look-ahead).</div>")
+            return
+        ui.html_block(f"<div class='sd-warn'>Survivorship bias: delisted stocks are missing from free data, so results look slightly better "
+                      f"than reality. Signal history covers {res['range'][0]} → {res['range'][1]}.</div>")
+        if not res["stats"]:
+            ui.empty("No trades for these settings.")
+            return
+        _stats_tiles(res["stats"])
+        c1, c2 = st.columns([1.6, 1])
+        with c1:
+            eq = res["equity"]
+            st.plotly_chart(charts.line_chart(eq, "date", {"equity": C["amber"]}, height=280, legend=False, ytitle="EQUITY (x start)"),
+                            width="stretch", config=charts.CONFIG)
+        with c2:
+            st.plotly_chart(charts.histogram(res["trades"]["r_multiple"], 280), width="stretch", config=charts.CONFIG)
+        tabs = st.tabs(["By regime", "By sector", "By cap bucket", "By exit reason", "Trades"])
+        for t, k in zip(tabs[:4], ["regime", "sector", "cap_bucket", "exit_reason"]):
+            with t:
+                ui.table(res["breakdowns"][k], fmts={"expectancy_r": lambda v, r: ui.updown(v, 2, False), "total_r": lambda v, r: ui.updown(v, 1, False)},
+                         numeric={"trades", "win_rate", "expectancy_r", "total_r"})
+        with tabs[4]:
+            T = res["trades"]
+            st.dataframe(T[["symbol", "signal_date", "entry_date", "exit_date", "entry", "stop", "exit", "r_multiple", "pnl_pct", "exit_reason",
+                            "bars", "regime", "sector", "cap_bucket", "score"]], hide_index=True, width="stretch", height=360,
+                         column_config={"r_multiple": st.column_config.NumberColumn("R", format="%+.2f"),
+                                        "pnl_pct": st.column_config.NumberColumn("P&L %", format="%+.2f")})
+            st.download_button("EXPORT TRADES CSV", T.to_csv(index=False), "backtest_trades.csv", "text/csv", key="bt_exp")
+        if st.button("SAVE THIS RUN", key="bt_save"):
+            st.toast(f"saved {backtest.save(res)}")
+    runs = data.uq("SELECT run_id, screen_id, started, stats_json FROM backtest_runs ORDER BY started DESC LIMIT 20")
+    if not runs.empty:
+        with ui.panel("Saved runs", "LABX RUNS"):
+            s = pd.json_normalize(runs["stats_json"].map(json.loads))
+            ui.table(pd.concat([runs[["run_id", "screen_id", "started"]], s[["trades", "win_rate", "expectancy_r", "profit_factor", "max_drawdown_pct"]]], axis=1))
+
+
+def _journal() -> None:
+    tr = data.uq("SELECT * FROM trades ORDER BY entry_date DESC")
+    with ui.panel("Trade journal", "LABX JRNL"):
+        with st.expander("Add or edit a trade", expanded=tr.empty):
+            ids = ["(new)"] + tr["id"].tolist()
+            pick = st.selectbox("Trade", ids, format_func=lambda i: "New trade" if i == "(new)" else
+                                f"#{i} {tr.loc[tr['id'] == i, 'symbol'].iloc[0]} {tr.loc[tr['id'] == i, 'entry_date'].iloc[0]}", key="jr_pick")
+            row = tr[tr["id"] == pick].iloc[0] if pick != "(new)" else None
+            g = (lambda k, d=None: (row[k] if row is not None and pd.notna(row[k]) and row[k] != "" else d))
+            with st.form(f"jr_form_{pick}"):
+                c = st.columns(6)
+                syms = data.symbols()["symbol"].tolist()
+                sym = c[0].selectbox("Symbol", syms, index=syms.index(g("symbol")) if g("symbol") in syms else 0)
+                side = c[1].selectbox("Side", ["long", "short"], index=0 if g("side", "long") == "long" else 1)
+                setup = c[2].selectbox("Setup", [s.id for s in SCREENS] + ["other"],
+                                       index=([s.id for s in SCREENS] + ["other"]).index(g("setup", "S5")) if g("setup", "S5") in [s.id for s in SCREENS] + ["other"] else 0)
+                ed = c[3].date_input("Entry date", pd.Timestamp(g("entry_date", datetime.now().date().isoformat())).date())
+                e = c[4].number_input("Entry", 0.0, 1e7, float(g("entry", 0.0)))
+                stp = c[5].number_input("Stop", 0.0, 1e7, float(g("stop", 0.0)))
+                c = st.columns(6)
+                qty = c[0].number_input("Qty", 0.0, 1e9, float(g("qty", 0.0)))
+                closed = c[1].checkbox("Closed", value=g("exit_date") is not None)
+                xd = c[2].date_input("Exit date", pd.Timestamp(g("exit_date", datetime.now().date().isoformat())).date())
+                xp = c[3].number_input("Exit", 0.0, 1e7, float(g("exit", 0.0)))
+                fees = c[4].number_input("Fees ₹", 0.0, 1e7, float(g("fees", 0.0)))
+                reg = c[5].selectbox("Regime at entry", ["GREEN", "YELLOW", "ORANGE", "RED"],
+                                     index=["GREEN", "YELLOW", "ORANGE", "RED"].index(g("regime_at_entry", "GREEN")) if g("regime_at_entry", "GREEN") in ["GREEN", "YELLOW", "ORANGE", "RED"] else 0)
+                notes = st.text_input("Notes", g("notes", ""))
+                shot = st.text_input("Screenshot path", g("screenshot", ""))
+                ok = st.form_submit_button("SAVE TRADE", type="primary")
+            if ok:
+                sgn = 1 if side == "long" else -1
+                risk_ps = (e - stp) * sgn
+                r = ((xp - e) * sgn - fees / max(qty, 1)) / risk_ps if closed and risk_ps > 0 else None
+                u = data.q("SELECT sector, cap_bucket FROM universe WHERE symbol = ?", sym)
+                vals = [sym, side, setup, ed.isoformat(), e, stp, qty, xd.isoformat() if closed else None, xp if closed else None, fees, r, reg,
+                        u["sector"].iloc[0] if not u.empty else None, u["cap_bucket"].iloc[0] if not u.empty else None, notes, shot,
+                        datetime.now().isoformat(timespec="seconds")]
+                cols = "symbol, side, setup, entry_date, entry, stop, qty, exit_date, exit, fees, r_multiple, regime_at_entry, sector, cap_bucket, notes, screenshot, updated_at"
+                if row is None:
+                    db.user_exec(f"INSERT INTO trades ({cols}) VALUES ({','.join('?' * 17)})", vals)
+                else:
+                    db.user_exec(f"UPDATE trades SET {', '.join(c.strip() + '=?' for c in cols.split(','))} WHERE id=?", vals + [int(pick)])
+                st.rerun()
+            if row is not None and st.button("DELETE TRADE", key="jr_del"):
+                db.user_exec("DELETE FROM trades WHERE id=?", [int(pick)])
+                st.rerun()
+        closed = tr[tr["exit_date"].notna() & (tr["exit_date"] != "")].copy()
+        if closed.empty:
+            ui.empty("No closed trades yet.")
+            return
+        mae, mfe = [], []
+        for r in closed.itertuples():
+            px = data.q("SELECT date, h, l FROM prices_adj WHERE symbol = ? AND date BETWEEN ? AND ?", r.symbol, r.entry_date, r.exit_date)
+            a, f = metrics.mae_mfe(px, r.entry_date, r.exit_date, r.entry, r.side)
+            mae.append(a)
+            mfe.append(f)
+        closed["MAE %"], closed["MFE %"] = mae, mfe
+        closed["days"] = (pd.to_datetime(closed["exit_date"]) - pd.to_datetime(closed["entry_date"])).dt.days
+        closed["weekday"] = pd.to_datetime(closed["entry_date"]).dt.day_name().str[:3]
+        r = closed["r_multiple"].dropna()
+        wins, losses = r[r > 0], r[r <= 0]
+        _stats_tiles({"trades": len(r), "win_rate": round(len(wins) / len(r) * 100, 1) if len(r) else 0,
+                      "avg_win_r": wins.mean() if len(wins) else 0, "avg_loss_r": losses.mean() if len(losses) else 0,
+                      "expectancy_r": r.mean() if len(r) else 0, "total_r": r.sum(), "avg_bars": round(closed["days"].mean(), 1),
+                      "profit_factor": wins.sum() / -losses.sum() if losses.sum() < 0 else None, "max_drawdown_pct": None, "cagr_pct": None})
+        c1, c2 = st.columns([1.6, 1])
+        with c1:
+            ui.table(closed[["id", "symbol", "setup", "entry_date", "exit_date", "entry", "exit", "stop", "qty", "r_multiple", "MAE %", "MFE %",
+                             "days", "regime_at_entry", "sector", "notes"]],
+                     fmts={"r_multiple": lambda v, r: ui.updown(v, 2, False), "MAE %": lambda v, r: ui.updown(v), "MFE %": lambda v, r: ui.updown(v)},
+                     numeric={"entry", "exit", "stop", "qty", "r_multiple", "MAE %", "MFE %", "days"}, height=360)
+        with c2:
+            st.plotly_chart(charts.histogram(r, 260, 20), width="stretch", config=charts.CONFIG)
+        tabs = st.tabs(["By setup", "By regime", "By sector", "By cap bucket", "By weekday"])
+        for t, k in zip(tabs, ["setup", "regime_at_entry", "sector", "cap_bucket", "weekday"]):
+            with t:
+                g = closed.dropna(subset=["r_multiple"]).groupby(closed[k].fillna("–"))["r_multiple"]
+                tab = pd.DataFrame({"trades": g.size(), "win_rate": g.apply(lambda x: (x > 0).mean() * 100).round(1),
+                                    "avg_r": g.mean().round(2), "expectancy_r": g.mean().round(2),
+                                    "profit_factor": g.apply(lambda x: round(x[x > 0].sum() / -x[x <= 0].sum(), 2) if (x <= 0).any() and x[x <= 0].sum() < 0 else None)}).reset_index()
+                ui.table(tab, fmts={"avg_r": lambda v, r: ui.updown(v, 2, False), "expectancy_r": lambda v, r: ui.updown(v, 2, False)})
+        st.download_button("EXPORT JOURNAL CSV", tr.to_csv(index=False), "journal.csv", "text/csv", key="jr_exp")
+
+
+def render() -> None:
+    ui.page_header('Review', 'Backtest & Journal', 'Which setups and market conditions actually pay you?')
+    t1, t2, t3 = st.tabs(["BACKTEST", "TRADE JOURNAL", "V2 QUANT LAB & JOURNAL"])
+    with t1:
+        _backtest()
+    with t2:
+        _journal()
+    with t3:
+        from views import lab_v2
+        lab_v2.render_tabs()

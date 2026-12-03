@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+data/
+!data/.gitkeep
+config.yaml.bak
+.pytest_cache/
+.ruff_cache/
+build_pack/
+data/replay_work.duckdb

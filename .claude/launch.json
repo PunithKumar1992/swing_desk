@@ -1,0 +1,44 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "swingdesk",
+      "runtimeExecutable": ".venv/Scripts/python.exe",
+      "runtimeArgs": [
+        "-m",
+        "streamlit",
+        "run",
+        "app.py",
+        "--server.port",
+        "8501",
+        "--server.headless",
+        "true"
+      ],
+      "port": 8501
+    },
+    {
+      "name": "swingdesk-demo",
+      "runtimeExecutable": "cmd.exe",
+      "runtimeArgs": [
+        "/c",
+        "set SWINGDESK_DB=data\\demo.duckdb&& set SWINGDESK_USER_DB=data\\demo_user.sqlite&& .venv\\Scripts\\python.exe -m streamlit run app.py --server.port 8510 --server.headless true --server.runOnSave true"
+      ],
+      "port": 8510
+    },
+    {
+      "name": "swingdesk-check",
+      "runtimeExecutable": ".venv/Scripts/python.exe",
+      "runtimeArgs": [
+        "-m",
+        "streamlit",
+        "run",
+        "app.py",
+        "--server.port",
+        "8521",
+        "--server.headless",
+        "true"
+      ],
+      "port": 8521
+    }
+  ]
+}
