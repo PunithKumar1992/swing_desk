@@ -61,6 +61,10 @@ def ensure_cloud_data() -> None:
     try:
         with st.spinner("Syncing latest market database from cloud release…"):
             resp = requests.get(api_url, headers=headers, timeout=20)
+            if resp.status_code == 404:
+                if not db_path.exists():
+                    st.info("No `latest-data` release found yet. Run the **Daily SwingDesk Data Update** workflow in GitHub Actions (or upload `swing.duckdb` to a release tagged `latest-data`).")
+                return
             resp.raise_for_status()
             assets = resp.json().get("assets", [])
             asset = next((a for a in assets if a.get("name") == db_path.name), None)

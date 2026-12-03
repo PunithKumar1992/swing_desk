@@ -10,6 +10,7 @@ Two stores, chosen so the app and the nightly updater never block each other:
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from typing import Iterator, Sequence
@@ -134,13 +135,17 @@ class DatabaseBusy(RuntimeError):
     """Raised when the market database is locked by a running update."""
 
 
+_INIT_LOCK = threading.Lock()
+
+
 def connect(read_only: bool = False, retries: int = 5) -> duckdb.DuckDBPyConnection:
     """Open the market DuckDB file. Read-only opens retry briefly if an update holds the lock."""
     p = config.path("db")
+    p.parent.mkdir(parents=True, exist_ok=True)
     if read_only and not p.exists():
-        con = duckdb.connect(str(p))
-        con.execute(MARKET_SCHEMA)
-        con.close()
+        with _INIT_LOCK:
+            if not p.exists():
+                init_market()
     last: Exception | None = None
     for i in range(retries):
         try:
