@@ -1,11 +1,16 @@
 name: Daily SwingDesk Data Update
 
 on:
+  # GitHub delays or silently drops scheduled runs at busy times (on the hour and half hour),
+  # so these use odd minutes and the evening update has a backup run. A repeat run is harmless:
+  # update.py only loads missing days, then recomputes the engines.
   schedule:
-    # 8:00 PM IST (14:30 UTC) Monday-Friday: full EOD bhavcopy + engines
-    - cron: "30 14 * * 1-5"
-    # 8:00 AM IST (02:30 UTC) Monday-Friday: morning global cues refresh
-    - cron: "30 2 * * 1-5"
+    # 7:47 PM IST (14:17 UTC) Monday-Friday: full EOD bhavcopy + engines
+    - cron: "17 14 * * 1-5"
+    # 10:13 PM IST (16:43 UTC) Monday-Friday: backup EOD run in case the first was dropped or NSE was late
+    - cron: "43 16 * * 1-5"
+    # 7:41 AM IST (02:11 UTC) Monday-Friday: morning global cues refresh
+    - cron: "11 2 * * 1-5"
   workflow_dispatch:
     inputs:
       mode:
@@ -19,6 +24,11 @@ on:
 
 permissions:
   contents: write
+
+# Never let two runs write the release at the same time; a later run waits for the earlier one.
+concurrency:
+  group: swingdesk-data-update
+  cancel-in-progress: false
 
 jobs:
   update-data:
@@ -53,7 +63,7 @@ jobs:
 
       - name: Run SwingDesk update
         run: |
-          if [ "${{ github.event.inputs.mode }}" = "cues-only" ] || [ "${{ github.event.schedule }}" = "30 2 * * 1-5" ]; then
+          if [ "${{ github.event.inputs.mode }}" = "cues-only" ] || [ "${{ github.event.schedule }}" = "11 2 * * 1-5" ]; then
             python update.py --cues-only
           else
             python update.py
