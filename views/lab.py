@@ -253,17 +253,106 @@ def _journal() -> None:
 PAPER_COLOR = {"PENDING": C["yellow"], "OPEN": C["blue"], "CLOSED": C["grey"], "EXPIRED": C["grey"], "CANCELLED": C["grey"]}
 
 
-def _paper() -> None:
-    """Paper trades saved from Trade Ideas, played out on end-of-day prices."""
+PAPER_KINDS = {"ready": "Buy at the next open (never above the cap) · 1 session",
+               "wait": "Buy-stop at the buy price · valid 5 sessions",
+               "pullback": "Buy-stop at the buy price (pullback, 10-day trail) · 1 session"}
+
+
+def _paper_new() -> None:
+    """Create a paper trade by hand, right here, with the same rules as a Trade Ideas plan."""
+    from swingdesk.core import config
     from swingdesk.engines import paper
+    flash = st.session_state.pop("paper_new_flash", None)
+    if flash:
+        (st.success if flash[0] else st.warning)(flash[1])
+    with st.expander("➕ NEW PAPER TRADE", expanded=bool(flash and not flash[0])):
+        syms = data.symbols()
+        last = data.latest_date()
+        if syms.empty or last is None:
+            st.info("No price data yet. Run the data update first.")
+            return
+        names = dict(zip(syms["symbol"], syms["name"]))
+        c = st.columns([2, 3])
+        sym = c[0].selectbox("Stock", syms["symbol"].tolist(), index=None, placeholder="Type a symbol…", key="pn_sym",
+                             format_func=lambda s: f"{s} · {names.get(s) or ''}")
+        kind = c[1].radio("Order", list(PAPER_KINDS), format_func=PAPER_KINDS.get, key="pn_kind")
+        if not sym:
+            st.caption("Pick a stock. Buy, stop and targets are pre-filled from its last close and ATR; change any of them.")
+            return
+        px = data.q("SELECT date, c, atr14 FROM indicators WHERE symbol = ? AND date <= ? ORDER BY date DESC LIMIT 1", sym, last)
+        if px.empty:
+            st.warning(f"No prices for {sym}.")
+            return
+        close, atr = float(px["c"].iloc[0]), float(px["atr14"].iloc[0] or 0) or float(px["c"].iloc[0]) * 0.03
+        e0 = round(close, 2)
+        s0 = round(e0 - 1.5 * atr, 2)
+        k = f"{sym}_{kind}"  # new defaults whenever the stock or order type changes
+        c = st.columns(6)
+        entry = c[0].number_input("Buy at", min_value=0.01, value=e0, step=0.05, format="%.2f", key=f"pn_e_{k}")
+        cap = c[1].number_input("Do not pay above", min_value=0.01, value=round(entry * 1.01, 2), step=0.05, format="%.2f",
+                                key=f"pn_cap_{k}_{entry}")
+        stop = c[2].number_input("Stop loss", min_value=0.01, value=min(s0, round(entry * 0.97, 2)), step=0.05, format="%.2f",
+                                 key=f"pn_s_{k}_{entry}")
+        R = entry - stop
+        t1 = c[3].number_input("Target 1", min_value=0.01, value=round(entry + 2 * max(R, 0.01), 2), step=0.05, format="%.2f",
+                               key=f"pn_t1_{k}_{entry}_{stop}")
+        t2 = c[4].number_input("Target 2", min_value=0.01, value=round(entry + 3 * max(R, 0.01), 2), step=0.05, format="%.2f",
+                               key=f"pn_t2_{k}_{entry}_{stop}")
+        capital = float(config.get("risk.capital", 1_000_000))
+        risk_pct = float(config.get("risk.base_risk_pct", 1.0))
+        q0 = int(capital * risk_pct / 100 // R) if R > 0 else 1
+        q0 = max(1, min(q0, int(capital * float(config.get("risk.position_cap_pct", 20)) / 100 // entry) or 1))
+        qty = c[5].number_input("Shares", min_value=1, value=q0, step=1, key=f"pn_q_{k}_{entry}_{stop}")
+        c = st.columns([1, 2, 2])
+        plan_day = c[0].date_input("Plan date", value=last.date(), max_value=last.date(), key="pn_day",
+                                   help="The order is checked from the session after this date. Pick an earlier date to "
+                                        "practise on past prices.")
+        setup = c[1].text_input("Setup / reason", value="Manual", key="pn_setup", max_chars=40)
+        rg = data.q("SELECT state FROM regime WHERE date <= ? ORDER BY date DESC LIMIT 1", pd.Timestamp(plan_day))
+        state = str(rg["state"].iloc[0]) if not rg.empty else "GREEN"
+        errs = [m for bad, m in [
+            (stop >= entry, "Stop must be below the buy price."),
+            (cap < entry, "\"Do not pay above\" must be at or above the buy price."),
+            (t1 <= entry, "Target 1 must be above the buy price."),
+            (t2 < t1, "Target 2 must be at or above Target 1."),
+        ] if bad]
+        risk_amt = (entry - stop) * qty
+        rr = (t2 - entry) / R if R > 0 else 0
+        ui.html_block(f"<div class='mut' style='margin:4px 0'>Last close ₹{close:,.2f} ({pd.Timestamp(px['date'].iloc[0]):%d %b}) · "
+                      f"ATR ₹{atr:,.2f} · risk <b>₹{risk_amt:,.0f}</b> ({risk_amt / capital * 100:.2f}% of capital) · "
+                      f"position ₹{entry * qty:,.0f} · Target 2 = <b>{rr:.1f}R</b> · market on plan date: "
+                      f"{ui.tag(state, {'GREEN': C['green'], 'YELLOW': C['yellow'], 'ORANGE': C['orange'], 'RED': C['red']}.get(state))}</div>")
+        if state in ("ORANGE", "RED"):
+            ui.html_block("<div class='sd-warn'>The market gate says no new buys today. You can still save it, but it counts "
+                          "against \"Respects the market gate\" in the readiness checks.</div>")
+        for m in errs:
+            st.error(m)
+        if c[2].button("EXECUTE PAPER TRADE", key="pn_go", type="primary", disabled=bool(errs), width="stretch",
+                       icon=":material/play_arrow:"):
+            idea = {"symbol": sym, "kind": "pullback" if kind == "pullback" else "breakout", "ready": kind == "ready",
+                    "qty": int(qty), "entry": float(entry), "max_buy": float(cap), "stop": float(stop), "t1": float(t1),
+                    "t2": float(t2), "screen_id": "", "setup_name": setup.strip() or "Manual", "verdict": "MANUAL", "score": 0}
+            ok, msg = paper.add(idea, plan_day, state)
+            st.session_state["paper_new_flash"] = (ok, msg)
+            if ok:
+                for key in [x for x in st.session_state if str(x).startswith("pn_")]:
+                    del st.session_state[key]
+            st.rerun()
+
+
+def _paper() -> None:
+    """Paper trades saved from Trade Ideas or entered here, played out on end-of-day prices."""
+    from swingdesk.engines import paper
+    _paper_new()
     try:
         paper.evaluate()
     except db.DatabaseBusy:
         st.info("Prices are being updated; paper results refresh when the update finishes.")
     T = data.uq("SELECT * FROM paper_trades ORDER BY coalesce(entry_date, plan_date) DESC, id DESC")
     if T.empty:
-        ui.empty("Open Trade Ideas and press Paper trade on any card. The app saves the plan and, every evening after the data "
-                 "update, checks whether it would have filled, hit the stop or reached the targets.", "No paper trades yet")
+        ui.empty("Use NEW PAPER TRADE above, or open Trade Ideas and press Paper trade on any card. The app saves the plan and, "
+                 "every evening after the data update, checks whether it would have filled, hit the stop or reached the targets.",
+                 "No paper trades yet")
         return
     s = paper.stats(T)
 
