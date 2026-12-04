@@ -211,23 +211,71 @@ def run_scan(universe: str = "liquid", strategies: list[str] | None = None, trig
     if not res.empty:
         res = res.sort_values(["Score", "RS Rating"], ascending=False).reset_index(drop=True)
     secs = time.time() - t0
+    run_at = datetime.now().isoformat(timespec="seconds")
     rid = db.user_exec("INSERT INTO scanboard_runs (run_at, asof, universe, trigger, n_scanned, n_hits, seconds, status, file) "
-                       "VALUES (?,?,?,?,?,?,?,?,?)", [datetime.now().isoformat(timespec="seconds"), str(asof), universe, trigger, n,
+                       "VALUES (?,?,?,?,?,?,?,?,?)", [run_at, str(asof), universe, trigger, n,
                                                        len(res), round(secs, 1), "OK", ""])
     f = folder() / f"run_{rid}.parquet"
     res.to_parquet(f, index=False)
     db.user_exec("UPDATE scanboard_runs SET file = ? WHERE id = ?", [f.name, rid])
+    if trigger == "nightly":
+        try:
+            _save_to_market(res, run_at, str(asof), universe, n, round(secs, 1))
+        except Exception:  # noqa: BLE001 - the user-store copy above is still there
+            log.exception("could not copy the nightly scan into the market database")
     if progress:
         progress(1.0, f"Done: {len(res)} setups in {secs:.0f}s")
     return {"run_id": rid, "hits": len(res), "scanned": n, "seconds": round(secs, 1), "asof": str(asof)}
 
 
+NIGHTLY_ID = 0  # run id of the nightly scan stored in the market database (user-store ids start at 1)
+
+
+def _save_to_market(res: pd.DataFrame, run_at: str, asof: str, universe: str, n: int, secs: float) -> None:
+    """Copy the nightly scan into the market database, so it travels with the data snapshot (Streamlit Cloud gets
+    swing.duckdb from GitHub, but not the user store or data/scanboard)."""
+    with db.market() as con:
+        con.execute("""CREATE OR REPLACE TABLE scanboard_nightly_meta AS SELECT ?::VARCHAR AS run_at, ?::VARCHAR AS asof,
+                       ?::VARCHAR AS universe, ?::INTEGER AS n_scanned, ?::INTEGER AS n_hits, ?::DOUBLE AS seconds""",
+                    [run_at, asof, universe, n, len(res), secs])
+        if res.empty:
+            con.execute('CREATE OR REPLACE TABLE scanboard_nightly ("Symbol" VARCHAR, "Setup" VARCHAR)')
+        else:
+            con.register("_sb_res", res)
+            con.execute("CREATE OR REPLACE TABLE scanboard_nightly AS SELECT * FROM _sb_res")
+            con.unregister("_sb_res")
+
+
+def _market_nightly() -> pd.DataFrame:
+    """The nightly run saved in the market database as a scanboard_runs-shaped row (empty if none / busy)."""
+    try:
+        m = db.query("SELECT * FROM scanboard_nightly_meta")
+    except Exception:  # noqa: BLE001 - table not there yet (older snapshot) or database busy
+        return pd.DataFrame()
+    if m.empty:
+        return m
+    m = m.assign(id=NIGHTLY_ID, trigger="nightly", status="OK", file="")
+    return m[["id", "run_at", "asof", "universe", "trigger", "n_scanned", "n_hits", "seconds", "status", "file"]]
+
+
 def runs(limit: int = 60) -> pd.DataFrame:
+    """Scan runs, newest first: this computer's own runs plus the nightly run that came with the market data
+    (shown when no own run has the same time, e.g. on Streamlit Cloud)."""
     _ensure_table()
-    return db.user_query("SELECT * FROM scanboard_runs WHERE status = 'OK' ORDER BY id DESC LIMIT ?", [limit])
+    own = db.user_query("SELECT * FROM scanboard_runs WHERE status = 'OK' ORDER BY id DESC LIMIT ?", [limit])
+    nightly = _market_nightly()
+    if nightly.empty or (not own.empty and nightly["run_at"].iloc[0] in set(own["run_at"])):
+        return own
+    out = pd.concat([nightly, own], ignore_index=True) if not own.empty else nightly
+    return out.sort_values("run_at", ascending=False, kind="stable").head(limit).reset_index(drop=True)
 
 
 def results(run_id: int) -> pd.DataFrame:
+    if run_id == NIGHTLY_ID:
+        try:
+            return db.query("SELECT * FROM scanboard_nightly")
+        except Exception:  # noqa: BLE001
+            return pd.DataFrame()
     r = db.user_query("SELECT file FROM scanboard_runs WHERE id = ?", [run_id])
     if r.empty or not r["file"].iloc[0]:
         return pd.DataFrame()
