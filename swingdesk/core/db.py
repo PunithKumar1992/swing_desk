@@ -9,6 +9,7 @@ Two stores, chosen so the app and the nightly updater never block each other:
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 import time
@@ -145,8 +146,30 @@ class DatabaseBusy(RuntimeError):
 _INIT_LOCK = threading.Lock()
 
 
+WRITER_WAIT_S = 180.0   # how long a writer keeps trying while the app's short reads hold the file
+_WAITING_FRESH_S = 15.0  # a waiting flag older than this is stale (its writer stopped refreshing it)
+
+
+def _waiting_path():
+    """Flag a writer keeps fresh while it waits for the lock. Readers in other processes back off while it
+    is fresh, so the app's constant short reads (every page, every viewer) cannot starve an update."""
+    p = config.path("db")
+    return p.with_name(p.name + ".writer-waiting")
+
+
+def _writer_waiting() -> bool:
+    f = _waiting_path()
+    try:
+        if time.time() - f.stat().st_mtime > _WAITING_FRESH_S:
+            return False
+        return f.read_text(encoding="utf-8").strip() != str(os.getpid())  # never block the writer's own reads
+    except (OSError, ValueError):
+        return False
+
+
 def connect(read_only: bool = False, retries: int = 5) -> duckdb.DuckDBPyConnection:
-    """Open the market DuckDB file. Read-only opens retry briefly if an update holds the lock."""
+    """Open the market DuckDB file. Read-only opens retry briefly if an update holds the lock;
+    write opens wait up to WRITER_WAIT_S, asking readers to step aside meanwhile."""
     p = config.path("db")
     p.parent.mkdir(parents=True, exist_ok=True)
     if read_only and not p.exists():
@@ -154,13 +177,38 @@ def connect(read_only: bool = False, retries: int = 5) -> duckdb.DuckDBPyConnect
             if not p.exists():
                 init_market()
     last: Exception | None = None
-    for i in range(retries):
+    if read_only:
+        if _writer_waiting():
+            raise DatabaseBusy("database is busy (an update is starting)")
+        for i in range(retries):
+            try:
+                return duckdb.connect(str(p), read_only=True)
+            except duckdb.IOException as e:  # locked by another process
+                last = e
+                time.sleep(0.4 * (i + 1))
+        raise DatabaseBusy(f"database is busy (an update is probably running): {last}")
+    flag = _waiting_path()
+    deadline = time.time() + WRITER_WAIT_S
+    try:
+        while True:
+            try:
+                return duckdb.connect(str(p), read_only=False)
+            except duckdb.IOException as e:  # readers (the app) or another writer hold the file
+                last = e
+                if time.time() >= deadline:
+                    raise DatabaseBusy(f"database is busy (another process kept it open for "
+                                       f"{WRITER_WAIT_S:.0f} s): {last}") from e
+                try:
+                    flag.write_text(str(os.getpid()), encoding="utf-8")  # refreshes the mtime too
+                except OSError:
+                    pass
+                time.sleep(0.5)
+    finally:
         try:
-            return duckdb.connect(str(p), read_only=read_only)
-        except duckdb.IOException as e:  # locked by another process
-            last = e
-            time.sleep(0.4 * (i + 1))
-    raise DatabaseBusy(f"database is busy (an update is probably running): {last}")
+            if flag.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                flag.unlink()
+        except OSError:
+            pass
 
 
 def marker_path():
