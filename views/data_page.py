@@ -7,7 +7,7 @@ import pandas as pd
 import streamlit as st
 import yaml
 
-from swingdesk.core import bgjobs, config
+from swingdesk.core import bgjobs, cloud_sync, config
 from ui import components as ui, data, jobs
 from ui.theme import C
 
@@ -205,7 +205,89 @@ def render() -> None:
         uni = data.q("SELECT count(*) n, count(*) FILTER (WHERE sector = 'Unmapped') unm, max(updated_at) upd FROM universe").iloc[0]
         ui.html_block(f"<div class='mut' style='font-size:11.5px;margin-top:6px'>universe {int(uni['n'])} symbols · "
                       f"{int(uni['unm'])} unmapped sector · refreshed {uni['upd']}</div>")
-    with c2, ui.panel("Actions", "DATA RUN"):
+    if cloud_sync.is_cloud():
+        with c2:
+            _cloud_update_panel()
+    else:
+        _actions_panel(c2)
+
+    _user_data_panel()
+    if not cloud_sync.is_cloud():
+        _replay_panel()  # replay runs only where the update runs
+    _rest_of_page()
+
+
+_TOKEN_SETUP = """
+RUN UPDATE starts the GitHub Action, so the app needs a token that may start it:
+
+1. GitHub → Settings → Developer settings → **Fine-grained tokens** → Generate.
+   Repository access: **only** `{repo}`. Permissions: **Actions: Read and write**.
+2. Streamlit Cloud → this app → **Settings → Secrets**, add:
+```toml
+GITHUB_TOKEN = "github_pat_..."
+```
+Until then, start it by hand: [open the Action]({url}) → **Run workflow** → mode `eod`.
+"""
+
+
+def _ago(ts: str | None) -> str:
+    if not ts:
+        return "?"
+    t = pd.Timestamp(ts).tz_convert("Asia/Kolkata")
+    return f"{t:%d %b %H:%M} IST"
+
+
+@st.fragment(run_every=30)
+def _cloud_update_panel() -> None:
+    """Streamlit Cloud: the update runs as a GitHub Action (the app's container is too small for it)."""
+    with ui.panel("Update (GitHub Action)", "DATA RUN",
+                  sub="On the cloud the update runs on GitHub, then this app loads the new data · refreshes every 30 s"):
+        run = cloud_sync.latest_run()
+        busy = bool(run) and run.get("status") in ("queued", "in_progress", "waiting", "requested", "pending")
+        if cloud_sync.can_trigger():
+            if st.button("RUN UPDATE", key="cloud_update", type="primary", width="stretch", disabled=busy,
+                         help="Start the Daily SwingDesk Data Update Action on GitHub (about 10–30 minutes)"):
+                ok, msg = cloud_sync.trigger_update("eod")
+                if ok:
+                    st.toast("Update started on GitHub. This page loads the new data when it finishes.")
+                    st.session_state["_cloud_wait"] = True
+                    time.sleep(3)  # GitHub needs a moment before the new run is listed
+                    cloud_sync.latest_run.clear()
+                    st.rerun(scope="fragment")
+                else:
+                    st.error(f"Could not start the update: {msg}.")
+        else:
+            ui.html_block("<div class='sd-warn'>RUN UPDATE needs a GitHub token in this app's secrets.</div>")
+            with st.expander("How to set it up (2 minutes)"):
+                st.markdown(_TOKEN_SETUP.format(repo=cloud_sync.repo(), url=cloud_sync.actions_url()))
+        if run is None:
+            st.caption("Could not read the Action's status from GitHub.")
+        elif not run:
+            st.caption("The Action has not run yet.")
+        else:
+            state = run["status"] if busy else (run.get("conclusion") or run["status"])
+            col = {"success": C["green"], "failure": C["red"], "cancelled": C["grey"]}.get(state, C["yellow"])
+            ui.html_block(f"<div>Last run {ui.tag(state.upper().replace('_', ' '), col)} started {_ago(run['created_at'])} "
+                          f"({ui.esc(run.get('event') or '')}) · <a href='{ui.esc(run['html_url'])}' target='_blank'>open on GitHub ↗</a></div>")
+        rel = cloud_sync.release_info()
+        if rel:
+            loaded = cloud_sync.loaded_release()
+            newer = bool(loaded) and rel.get("updated_at", "") > loaded
+            ui.html_block(f"<div class='mut' style='font-size:11.5px;margin-top:6px'>Data snapshot on GitHub: {_ago(rel.get('updated_at'))} · "
+                          f"loaded here: {_ago(loaded) if loaded else 'unknown'}</div>")
+            if newer and not busy:
+                if cloud_sync.ensure_cloud_data(force=True):
+                    st.session_state.pop("_cloud_wait", None)
+                    st.rerun(scope="app")
+        if st.button("CHECK FOR NEW DATA", key="cloud_reload", width="stretch"):
+            if cloud_sync.ensure_cloud_data(force=True):
+                st.rerun(scope="app")
+            st.toast("You already have the latest data.")
+        st.caption("Scheduled on weekdays at 7:47 PM and 10:13 PM IST. Other maintenance actions run only on your own computer.")
+
+
+def _actions_panel(col) -> None:
+    with col, ui.panel("Actions", "DATA RUN"):
         cols = st.columns(2)
         for i, (lab, task, help_) in enumerate(ACTIONS):
             cols[i % 2].button(lab, key=f"act_{task}", help=help_, on_click=_start, args=(task,), width="stretch",
@@ -219,9 +301,8 @@ def render() -> None:
                       "<code>python update.py</code> · <code>python backfill.py</code> · <code>python -m swingdesk.tasks rebuild</code>. "
                       "Schedule update.bat in Windows Task Scheduler for 7:30 PM on weekdays.</div>")
 
-    _user_data_panel()
-    _replay_panel()
 
+def _rest_of_page() -> None:
     with ui.panel("Update log (run_log, last 40 rows)", "DATA LOG"):
         rl = data.q("SELECT run_time, run_id, step, status, rows, seconds, message FROM run_log ORDER BY run_time DESC LIMIT 40")
         ui.table(rl, fmts={"status": lambda v, r: ui.tag(v, {"OK": C["green"], "SKIP": C["grey"], "WARN": C["orange"]}.get(v, C["red"])),
