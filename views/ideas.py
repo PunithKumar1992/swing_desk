@@ -136,7 +136,8 @@ def _record_block(skipped: dict[str, int], blocked: list[dict], r, setup_name: s
     blocked.append({
         "symbol": r.symbol, "setup": setup_name, "close": float(r.c),
         "rs": float(r.rs_rating) if pd.notna(r.rs_rating) else None,
-        "sector": r.sector or "–", "quadrant": r.quadrant or "–",
+        "sector": r.sector if isinstance(r.sector, str) and r.sector else "–",
+        "quadrant": r.quadrant if isinstance(r.quadrant, str) and r.quadrant else "–",
         "gate_reason": bucket, "detail": detail,
     })
 
@@ -579,6 +580,7 @@ def _render_list(kind: str, day, state: str, mult: float, col: str, capital: flo
         ideas = ideas.sort_values("rank_score", ascending=False)
         if only_ready and not pb:
             ideas = ideas[ideas["ready"]]
+    live_syms = set(ideas["symbol"]) if not ideas.empty else set()  # incl. experimental ones, before the split below
     if not pb and not ideas.empty:
         exp_mask = ideas["screen_id"].isin(EXPERIMENTAL_SETUPS)
         exp_ideas = ideas[exp_mask].head(max_n)
@@ -613,13 +615,12 @@ def _render_list(kind: str, day, state: str, mult: float, col: str, capital: flo
         ui.tile("Filtered out for safety", f"{sum(skipped.values())}", ", ".join(f"{v} {k}" for k, v in skipped.items() if v) or "none", C["grey"]),
         ui.tile("Max loss per trade", f"₹{capital * risk_pct / 100 * mult:,.0f}", f"{risk_pct:g}% of capital × {mult:g}", C["red"]),
     ], cols=4)
-    if not blocked.empty:
-        with st.expander(f"Release Gate Watch — {len(blocked)} blocked setups to monitor", expanded=False):
+    # a stock blocked under one screen but shown as an idea under another is not "blocked": leave it out of the watch list
+    show_b = blocked[~blocked["symbol"].isin(live_syms)] if not blocked.empty else blocked
+    if not show_b.empty:
+        with st.expander(f"Release Gate Watch — {len(show_b)} blocked setups to monitor", expanded=False):
             st.caption("These stocks triggered a raw scan but were held back by safety rules (over-extended, lagging sector, "
                        "not Stage 2, trap flag, results soon, or wide stop). Watch them for when they cool off or improve.")
-            show_b = blocked[~blocked["symbol"].isin(ideas["symbol"])] if not ideas.empty else blocked
-            if show_b.empty:
-                show_b = blocked
             ui.table(show_b[["symbol", "setup", "close", "rs", "sector", "quadrant", "gate_reason", "detail"]],
                      fmts={"symbol": lambda v, r: f"<b style='font-family:var(--sans)'>{ui.esc(v)}</b>",
                            "close": lambda v, r: f"₹{v:,.2f}",
