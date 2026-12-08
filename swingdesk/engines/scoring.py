@@ -44,8 +44,46 @@ def gate(df: pd.DataFrame, state: str, kinds: pd.Series, side: pd.Series) -> pd.
     if state == "YELLOW":
         return ~longs | ((df["rs_rating"].fillna(0) >= sc["yellow_min_rs"]) & (df["score"] >= sc["yellow_min_score"]))
     if state == "ORANGE":
-        return ~longs | kinds.isin(["pullback"]) | df["setup"].astype(str).str.contains("PPIVOT|20EMA", regex=True)
+        return ~longs | kinds.isin(["pullback"]) | df["setup"].astype(str).str.contains("20EMA", regex=True)
     return ~longs  # RED
+
+
+MAX_EXT_ATR = 2.5
+
+
+def release_gate(
+    *,
+    liquid: bool,
+    rs_rating: float | None,
+    stage: float | int | None,
+    quadrant: str | None,
+    ext_atr: float | None,
+    days_to_results: int | None,
+    trap_flags: str | None = None,
+    pullback_grade: str | None = None,
+    min_rs: float = 85.0,
+    max_ext_atr: float = MAX_EXT_ATR,
+) -> tuple[str, str] | None:
+    """Safety & accuracy release gate for long trade ideas.
+
+    Returns (reason_bucket, detail) if the candidate should be blocked, or None if it passes.
+    """
+    if not liquid or (rs_rating is not None and pd.notna(rs_rating) and float(rs_rating) < min_rs):
+        rs_s = f"RS {float(rs_rating):.0f}" if rs_rating is not None and pd.notna(rs_rating) else "illiquid"
+        return "weak / illiquid", "illiquid" if not liquid else f"{rs_s} (< {min_rs:g})"
+    if days_to_results is not None and days_to_results <= 5:
+        return "results soon", f"results in {days_to_results}d"
+    traps = str(trap_flags or "")
+    if "ASM/GSM" in traps or "T2T" in traps or str(pullback_grade or "").upper() == "D":
+        why = "ASM/GSM or T2T trap" if ("ASM/GSM" in traps or "T2T" in traps) else "pullback grade D"
+        return "trap / low quality", why
+    if stage is not None and pd.notna(stage) and int(stage) != 2:
+        return "not Stage 2", f"Stage {int(stage)}"
+    if isinstance(quadrant, str) and quadrant == "Lagging":
+        return "lagging sector", "sector Lagging"
+    if ext_atr is not None and pd.notna(ext_atr) and float(ext_atr) > max_ext_atr:
+        return "over-extended", f"{float(ext_atr):.1f} ATR above 21 EMA"
+    return None
 
 
 def update_tiers(con: duckdb.DuckDBPyConnection) -> int:

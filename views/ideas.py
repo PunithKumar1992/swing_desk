@@ -14,7 +14,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from swingdesk.core import config, db
-from swingdesk.engines import backtest, risk
+from swingdesk.engines import backtest, risk, scoring
 from ui import charts, components as ui, data, shell
 from ui.theme import C, STATE_COLOR
 
@@ -123,28 +123,59 @@ def _setup_history(_stamp: float) -> dict:
     return out
 
 
-def _build(day, capital: float, risk_pct: float, mult: float) -> tuple[pd.DataFrame, dict]:
+_SKIP_BUCKETS = ("results soon", "trap / low quality", "not Stage 2", "lagging sector", "over-extended",
+                 "stop too far", "entry too far", "weak / illiquid", "already ran up")
+
+
+def _new_skipped() -> dict[str, int]:
+    return {k: 0 for k in _SKIP_BUCKETS}
+
+
+def _record_block(skipped: dict[str, int], blocked: list[dict], r, setup_name: str, bucket: str, detail: str) -> None:
+    skipped[bucket] = skipped.get(bucket, 0) + 1
+    blocked.append({
+        "symbol": r.symbol, "setup": setup_name, "close": float(r.c),
+        "rs": float(r.rs_rating) if pd.notna(r.rs_rating) else None,
+        "sector": r.sector or "–", "quadrant": r.quadrant or "–",
+        "gate_reason": bucket, "detail": detail,
+    })
+
+
+def _check_release_gate(r, day) -> tuple[str, str] | None:
+    days_to = (len(pd.bdate_range(pd.Timestamp(day), pd.Timestamp(r.nxt))) - 1) if pd.notna(r.nxt) else None
+    atr = float(r.atr14) if pd.notna(r.atr14) and r.atr14 else None
+    ext = (float(r.c) - float(r.ema21)) / atr if pd.notna(r.ema21) and atr else None
+    return scoring.release_gate(
+        liquid=bool(r.liquid), rs_rating=r.rs_rating, stage=getattr(r, "stage", None),
+        quadrant=r.quadrant, ext_atr=ext, days_to_results=days_to,
+        trap_flags=getattr(r, "trap_flags", None), pullback_grade=getattr(r, "pullback_grade", None),
+        min_rs=MIN_RS,
+    )
+
+
+def _build_breakout_with_gate(day, capital: float, risk_pct: float, mult: float) -> tuple[pd.DataFrame, dict, pd.DataFrame]:
     df = data.q("""
         SELECT s.screen_id, s.symbol, s.score, s.setup, s."pivot" AS piv, s.stop, s.details_json,
                a.c, a.prev_c, i.atr14, i.ema21, i.rvol, i.sig50, i.stage, i.liquid, i.vol_sma20, i.turnover_sma20,
-               r.rs_rating, u.name, u.sector, u.cap_bucket, u.is_fno, sd.quadrant
+               r.rs_rating, u.name, u.sector, u.cap_bucket, u.is_fno, sd.quadrant,
+               q.trap_flags, q.pullback_grade
         FROM screen_results s JOIN prices_adj a USING (symbol, date) JOIN indicators i USING (symbol, date)
         LEFT JOIN rs_daily r USING (symbol, date) LEFT JOIN universe u USING (symbol)
         LEFT JOIN sector_daily sd ON sd.sector = u.sector AND sd.date = s.date
+        LEFT JOIN stock_quality q ON q.symbol = s.symbol AND q.date = s.date
         WHERE s.date = ? AND list_contains(?, s.screen_id)""", day, list(SETUPS))
-    skipped = {"results soon": 0, "stop too far": 0, "entry too far": 0, "weak / illiquid": 0, "already ran up": 0}
+    skipped = _new_skipped()
     if df.empty:
-        return df, skipped
+        return df, skipped, pd.DataFrame()
     earn = data.q("SELECT symbol, min(date) nxt FROM earnings_calendar WHERE date >= ? GROUP BY 1", day)
     df = df.merge(earn, on="symbol", how="left")
-    rows = []
+    rows, blocked = [], []
     for r in df.itertuples():
         det = data.details(r.details_json)
-        if not r.liquid or (pd.notna(r.rs_rating) and r.rs_rating < MIN_RS):
-            skipped["weak / illiquid"] += 1
-            continue
-        if pd.notna(r.nxt) and len(pd.bdate_range(pd.Timestamp(day), pd.Timestamp(r.nxt))) - 1 <= 5:
-            skipped["results soon"] += 1
+        setup_name = SETUPS[r.screen_id][0]
+        gate_hit = _check_release_gate(r, day)
+        if gate_hit is not None:
+            _record_block(skipped, blocked, r, setup_name, *gate_hit)
             continue
         c, atr = float(r.c), float(r.atr14) if pd.notna(r.atr14) else float(r.c) * 0.03
         pivot = float(r.piv) if pd.notna(r.piv) else None
@@ -152,13 +183,13 @@ def _build(day, capital: float, risk_pct: float, mult: float) -> tuple[pd.DataFr
         ready = r.screen_id in TRIGGERED or pivot is None or c >= pivot * 0.995
         if ready:
             if pivot and r.screen_id not in TRIGGERED and c > pivot * 1.05:
-                skipped["already ran up"] += 1
+                _record_block(skipped, blocked, r, setup_name, "already ran up", f"{(c / pivot - 1) * 100:+.1f}% above pivot")
                 continue
             entry = _tick(c, True)
         else:
             entry = _tick(pivot * 1.002, True)
             if (entry / c - 1) * 100 > 8:
-                skipped["entry too far"] += 1
+                _record_block(skipped, blocked, r, setup_name, "entry too far", f"{(entry / c - 1) * 100:.1f}% to pivot")
                 continue
         # structural stop from the screener, but never tighter than 2.5 ATR or 4% (the backtest shows tight stops just donate money)
         stop = float(r.stop) if pd.notna(r.stop) and r.stop < entry else entry
@@ -167,13 +198,13 @@ def _build(day, capital: float, risk_pct: float, mult: float) -> tuple[pd.DataFr
         risk_ps = entry - stop
         risk_pct_trade = risk_ps / entry * 100
         if risk_pct_trade > MAX_STOP_PCT or risk_ps <= 0:
-            skipped["stop too far"] += 1
+            _record_block(skipped, blocked, r, setup_name, "stop too far", f"{risk_pct_trade:.1f}% risk (> {MAX_STOP_PCT:g}%)")
             continue
         s_now = risk.size_position(capital, entry, stop, mult, r.vol_sma20, risk_pct)
         s_full = risk.size_position(capital, entry, stop, 1.0, r.vol_sma20, risk_pct)
         rows.append({
             "symbol": r.symbol, "name": r.name, "sector": r.sector, "cap": r.cap_bucket, "fno": bool(r.is_fno),
-            "screen_id": r.screen_id, "setup_name": SETUPS[r.screen_id][0], "score": float(r.score), "ready": ready,
+            "screen_id": r.screen_id, "setup_name": setup_name, "score": float(r.score), "ready": ready,
             "close": c, "chg": (c / r.prev_c - 1) * 100 if pd.notna(r.prev_c) and r.prev_c else None,
             "entry": entry, "stop": stop, "t1": _tick(entry + T1_R * risk_ps, True), "t2": _tick(entry + T2_R * risk_ps, True),
             "max_buy": _tick(entry * (1 + CHASE_PCT / 100), False), "atr_pct": atr / c * 100,
@@ -184,35 +215,41 @@ def _build(day, capital: float, risk_pct: float, mult: float) -> tuple[pd.DataFr
             "next_results": r.nxt,
         })
     out = pd.DataFrame(rows)
+    blk = pd.DataFrame(blocked).drop_duplicates(["symbol", "gate_reason"]) if blocked else pd.DataFrame()
     if out.empty:
-        return out, skipped
+        return out, skipped, blk
     out = out.sort_values(["score", "ready"], ascending=False).drop_duplicates("symbol")  # one plan per stock
-    return out.reset_index(drop=True), skipped
+    return out.reset_index(drop=True), skipped, blk
 
 
-def _build_pullback(day, capital: float, risk_pct: float, mult: float) -> tuple[pd.DataFrame, dict]:
+def _build(day, capital: float, risk_pct: float, mult: float) -> tuple[pd.DataFrame, dict]:
+    out, skipped, _ = _build_breakout_with_gate(day, capital, risk_pct, mult)
+    return out, skipped
+
+
+def _build_pullback_with_gate(day, capital: float, risk_pct: float, mult: float) -> tuple[pd.DataFrame, dict, pd.DataFrame]:
     """Confirmed breakout retests (screener S14) with a buy-stop plan. Same columns as _build, plus kind='pullback'."""
     df = data.q("""
         SELECT s.screen_id, s.symbol, s.score, s.setup, s."pivot" AS piv, s.stop, s.details_json,
-               a.c, a.prev_c, i.atr14, i.ema21, i.rvol, i.liquid, i.vol_sma20,
-               r.rs_rating, u.name, u.sector, u.cap_bucket, u.is_fno, sd.quadrant
+               a.c, a.prev_c, i.atr14, i.ema21, i.rvol, i.stage, i.liquid, i.vol_sma20,
+               r.rs_rating, u.name, u.sector, u.cap_bucket, u.is_fno, sd.quadrant,
+               q.trap_flags, q.pullback_grade
         FROM screen_results s JOIN prices_adj a USING (symbol, date) JOIN indicators i USING (symbol, date)
         LEFT JOIN rs_daily r USING (symbol, date) LEFT JOIN universe u USING (symbol)
         LEFT JOIN sector_daily sd ON sd.sector = u.sector AND sd.date = s.date
+        LEFT JOIN stock_quality q ON q.symbol = s.symbol AND q.date = s.date
         WHERE s.date = ? AND s.screen_id = 'S14'""", day)
-    skipped = {"results soon": 0, "stop too far": 0, "weak / illiquid": 0}
+    skipped = _new_skipped()
     if df.empty:
-        return df, skipped
+        return df, skipped, pd.DataFrame()
     earn = data.q("SELECT symbol, min(date) nxt FROM earnings_calendar WHERE date >= ? GROUP BY 1", day)
     df = df.merge(earn, on="symbol", how="left")
-    rows = []
+    rows, blocked = [], []
     for r in df.itertuples():
         det = data.details(r.details_json)
-        if not r.liquid or (pd.notna(r.rs_rating) and r.rs_rating < MIN_RS):
-            skipped["weak / illiquid"] += 1
-            continue
-        if pd.notna(r.nxt) and len(pd.bdate_range(pd.Timestamp(day), pd.Timestamp(r.nxt))) - 1 <= 5:
-            skipped["results soon"] += 1
+        gate_hit = _check_release_gate(r, day)
+        if gate_hit is not None:
+            _record_block(skipped, blocked, r, "Breakout retest", *gate_hit)
             continue
         c = float(r.c)
         entry = _tick(float(r.piv) + 0.05, True)          # buy-stop one tick above the reversal candle's high
@@ -220,7 +257,7 @@ def _build_pullback(day, capital: float, risk_pct: float, mult: float) -> tuple[
         risk_ps = entry - stop
         risk_pct_trade = risk_ps / entry * 100 if entry else 0
         if risk_ps <= 0 or risk_pct_trade > PB_MAX_STOP_PCT:
-            skipped["stop too far"] += 1
+            _record_block(skipped, blocked, r, "Breakout retest", "stop too far", f"{risk_pct_trade:.1f}% risk (> {PB_MAX_STOP_PCT:g}%)")
             continue
         s_now = risk.size_position(capital, entry, stop, mult, r.vol_sma20, risk_pct)
         s_full = risk.size_position(capital, entry, stop, 1.0, r.vol_sma20, risk_pct)
@@ -245,9 +282,15 @@ def _build_pullback(day, capital: float, risk_pct: float, mult: float) -> tuple[
             "quadrant": r.quadrant, "next_results": r.nxt,
         })
     out = pd.DataFrame(rows)
+    blk = pd.DataFrame(blocked).drop_duplicates(["symbol", "gate_reason"]) if blocked else pd.DataFrame()
     if out.empty:
-        return out, skipped
-    return out.sort_values("score", ascending=False).drop_duplicates("symbol").reset_index(drop=True), skipped
+        return out, skipped, blk
+    return out.sort_values("score", ascending=False).drop_duplicates("symbol").reset_index(drop=True), skipped, blk
+
+
+def _build_pullback(day, capital: float, risk_pct: float, mult: float) -> tuple[pd.DataFrame, dict]:
+    out, skipped, _ = _build_pullback_with_gate(day, capital, risk_pct, mult)
+    return out, skipped
 
 
 def assess(ideas: pd.DataFrame, hist: dict, state: str) -> pd.DataFrame:
@@ -528,7 +571,7 @@ def _render_list(kind: str, day, state: str, mult: float, col: str, capital: flo
     if pb:
         st.caption("Only stocks that broke out, pulled back to the breakout zone and printed a bullish reversal candle there. "
                    "Nothing else is listed.")
-    ideas, skipped = (_build_pullback if pb else _build)(day, capital, risk_pct, mult)
+    ideas, skipped, blocked = (_build_pullback_with_gate if pb else _build_breakout_with_gate)(day, capital, risk_pct, mult)
     hist = _setup_history(data.stamp())
     if not ideas.empty:
         ideas = assess(ideas, hist, state)
@@ -570,6 +613,24 @@ def _render_list(kind: str, day, state: str, mult: float, col: str, capital: flo
         ui.tile("Filtered out for safety", f"{sum(skipped.values())}", ", ".join(f"{v} {k}" for k, v in skipped.items() if v) or "none", C["grey"]),
         ui.tile("Max loss per trade", f"₹{capital * risk_pct / 100 * mult:,.0f}", f"{risk_pct:g}% of capital × {mult:g}", C["red"]),
     ], cols=4)
+    if not blocked.empty:
+        with st.expander(f"Release Gate Watch — {len(blocked)} blocked setups to monitor", expanded=False):
+            st.caption("These stocks triggered a raw scan but were held back by safety rules (over-extended, lagging sector, "
+                       "not Stage 2, trap flag, results soon, or wide stop). Watch them for when they cool off or improve.")
+            show_b = blocked[~blocked["symbol"].isin(ideas["symbol"])] if not ideas.empty else blocked
+            if show_b.empty:
+                show_b = blocked
+            ui.table(show_b[["symbol", "setup", "close", "rs", "sector", "quadrant", "gate_reason", "detail"]],
+                     fmts={"symbol": lambda v, r: f"<b style='font-family:var(--sans)'>{ui.esc(v)}</b>",
+                           "close": lambda v, r: f"₹{v:,.2f}",
+                           "rs": lambda v, r: "–" if pd.isna(v) else f"{v:.0f}",
+                           "gate_reason": lambda v, r: ui.tag(v, C["orange"])},
+                     numeric={"close", "rs"})
+            sel_c1, sel_c2 = st.columns([2, 1])
+            pick = sel_c1.selectbox("Inspect blocked stock", show_b["symbol"].unique().tolist(), key=f"blk_pick_{kind}")
+            if sel_c2.button("Open chart", key=f"blk_go_{kind}", width="stretch", icon=":material/candlestick_chart:"):
+                shell.go("stock", stock_symbol=pick, stock_list=show_b["symbol"].unique().tolist(), stock_list_name="RELEASE GATE WATCH")
+                st.rerun()
     if shown.empty:
         ui.empty(("No stock has a confirmed breakout retest (breakout, pullback to the zone, reversal candle) today. Waiting is also a decision."
                   if pb else "No setup passes all the safety checks today. That is normal — waiting is also a decision."),

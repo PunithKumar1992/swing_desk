@@ -12,7 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from swingdesk.core import db  # noqa: E402
-from swingdesk.engines import backtest, costs, guards, paper, review  # noqa: E402
+from swingdesk.engines import backtest, costs, guards, paper, review, scoring  # noqa: E402
 
 
 @pytest.fixture
@@ -77,3 +77,26 @@ def test_daily_equity_marks_open_trades():
                       "r_multiple": [2.0]})
     eq = backtest.daily_equity(T, {"A": g}, 1.0)
     assert list(np.round(eq["equity"], 4)) == [1.0, 0.98, 0.99, 1.02]  # -2R dip on day 2 shows up before the +2R exit
+
+
+def test_release_gate_blocks_risky_setups_and_allows_clean():
+    ok = dict(liquid=True, rs_rating=90.0, stage=2, quadrant="Leading", ext_atr=1.2, days_to_results=15)
+    assert scoring.release_gate(**ok) is None
+    assert scoring.release_gate(**{**ok, "liquid": False})[0] == "weak / illiquid"
+    assert scoring.release_gate(**{**ok, "rs_rating": 75.0})[0] == "weak / illiquid"
+    assert scoring.release_gate(**{**ok, "days_to_results": 3})[0] == "results soon"
+    assert scoring.release_gate(**{**ok, "trap_flags": "ASM/GSM"})[0] == "trap / low quality"
+    assert scoring.release_gate(**{**ok, "pullback_grade": "D"})[0] == "trap / low quality"
+    assert scoring.release_gate(**{**ok, "stage": 3})[0] == "not Stage 2"
+    assert scoring.release_gate(**{**ok, "quadrant": "Lagging"})[0] == "lagging sector"
+    assert scoring.release_gate(**{**ok, "ext_atr": 3.1})[0] == "over-extended"
+
+
+def test_orange_gate_blocks_ppivot_allows_20ema_and_pullback():
+    df = pd.DataFrame({
+        "setup": ["PPIVOT", "20EMA", "RETEST", "VCP"],
+        "rs_rating": [90, 90, 90, 90],
+        "score": [85, 85, 85, 85],
+    })
+    vis = scoring.gate(df, "ORANGE", pd.Series(["breakout", "breakout", "pullback", "breakout"]), pd.Series(["long"] * 4))
+    assert list(vis) == [False, True, True, False]
