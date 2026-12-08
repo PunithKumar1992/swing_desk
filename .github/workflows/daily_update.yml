@@ -66,7 +66,9 @@ jobs:
           if [ "${{ github.event.inputs.mode }}" = "cues-only" ] || [ "${{ github.event.schedule }}" = "11 2 * * 1-5" ]; then
             python update.py --cues-only
           else
-            python update.py
+            # NSE sometimes refuses GitHub's servers for a while (HTTP 403). One retry after a pause;
+            # it only loads the days still missing.
+            python update.py || { echo "Update failed, retrying in 10 minutes"; sleep 600; python update.py; }
           fi
 
       - name: Upload updated swing.duckdb to latest-data release

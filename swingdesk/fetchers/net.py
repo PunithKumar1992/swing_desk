@@ -30,6 +30,10 @@ HEADERS = {
 }
 
 
+# Same files on NSE's older archive host: used only when the main host refuses this machine (401/403).
+MIRRORS = [("://nsearchives.nseindia.com/", "://archives.nseindia.com/")]
+
+
 class NotPublished(Exception):
     """404 / empty file: a holiday or a file that is not out yet."""
 
@@ -40,6 +44,7 @@ class _Client:
         self.s.headers.update(HEADERS)
         self._primed = 0.0
         self._last = 0.0
+        self._cffi = None
         self._lock = threading.Lock()
 
     def _throttle(self) -> None:
@@ -59,8 +64,28 @@ class _Client:
         except requests.RequestException as e:
             log.debug("cookie priming failed: %s", e)
 
+    def _browser(self):
+        """curl_cffi session that looks like Chrome at the TLS level (None if curl_cffi is missing).
+        NSE's bot protection sometimes answers 403 to python-requests from cloud servers such as GitHub's."""
+        if self._cffi is None:
+            try:
+                from curl_cffi import requests as cr
+                s = cr.Session(impersonate="chrome", verify=ca_bundle())
+                s.headers.update({"Referer": HEADERS["Referer"], "Accept-Language": HEADERS["Accept-Language"]})
+                self._cffi = s
+            except Exception as e:  # noqa: BLE001
+                log.debug("curl_cffi unavailable: %s", e)
+                self._cffi = False
+        return self._cffi or None
+
+    def _routes(self, url: str) -> list[tuple[str, str]]:
+        """Ways to fetch url, tried in order when NSE refuses one with 401/403."""
+        urls = [url] + [url.replace(a, b, 1) for a, b in MIRRORS if a in url]
+        return [(via, u) for u in urls for via in ("requests", "browser")]
+
     def get(self, url: str, needs_cookies: bool = False) -> bytes:
-        """GET with retries. Raises NotPublished on 404 or an empty/HTML body for a file URL."""
+        """GET with retries. Raises NotPublished on 404 or an empty/HTML body for a file URL.
+        A 401/403 (NSE blocking this machine) is retried with a browser-like connection, then the mirror host."""
         retries = int(config.get("data.max_retries", 3))
         timeout = float(config.get("data.timeout_sec", 30))
         last: Exception | None = None
@@ -68,24 +93,41 @@ class _Client:
             if needs_cookies:
                 self.prime()
             for attempt in range(retries):
-                try:
-                    self._throttle()
-                    r = self.s.get(url, timeout=timeout)
-                    if r.status_code == 404:
-                        raise NotPublished(url)
+                blocked = False
+                for via, u in self._routes(url):
+                    sess = self.s if via == "requests" else self._browser()
+                    if sess is None:
+                        continue
+                    try:
+                        self._throttle()
+                        r = sess.get(u, timeout=timeout)
+                    except Exception as e:  # noqa: BLE001  (requests and curl_cffi errors)
+                        last = e
+                        break  # network trouble: back off, then start again from the first route
                     if r.status_code in (401, 403):
-                        self.prime(force=True)
-                        raise requests.HTTPError(f"{r.status_code} for {url}")
-                    r.raise_for_status()
+                        last, blocked = requests.HTTPError(f"{r.status_code} for {u}"), True
+                        continue  # blocked: try the next route straight away
+                    if r.status_code == 404:
+                        if u == url:
+                            raise NotPublished(url)
+                        last = requests.HTTPError(f"404 for {u}")
+                        continue  # a mirror may lag; the main host decides "not published"
+                    if r.status_code >= 400:
+                        last = requests.HTTPError(f"{r.status_code} for {u}")
+                        break
                     body = r.content
                     if len(body) < 50 or body[:15].lower().startswith((b"<!doctype", b"<html")):
-                        raise NotPublished(f"empty or HTML body for {url}")
+                        if u == url:
+                            raise NotPublished(f"empty or HTML body for {url}")
+                        last = requests.HTTPError(f"empty or HTML body for {u}")
+                        continue
+                    if (via, u) != ("requests", url):
+                        log.info("fetched %s via %s after a refusal", u, via)
                     return body
-                except NotPublished:
-                    raise
-                except requests.RequestException as e:
-                    last = e
-                    time.sleep(2 ** attempt * 2)
+                if blocked:
+                    self.prime(force=True)
+                if attempt + 1 < retries:
+                    time.sleep(min(60, (10 if blocked else 2) * 2 ** attempt))
         raise ConnectionError(f"failed after {retries} tries: {url} ({last})")
 
 
