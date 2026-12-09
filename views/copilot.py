@@ -1,17 +1,17 @@
-"""Read-only agentic copilot for grounded SwingDesk market and trade research."""
+"""Evidence-grounded SwingDesk research copilot with confirmation-gated app actions."""
 from __future__ import annotations
 
 import json
 import math
 import re
 import time
-from datetime import date
+from datetime import date, datetime
 
 import pandas as pd
 import requests
 import streamlit as st
 
-from swingdesk.core import config
+from swingdesk.core import config, db
 from ui import data
 from views import ai_research, analysis, ideas
 
@@ -22,8 +22,11 @@ MAX_HISTORY_MESSAGES = 6
 MAX_HISTORY_CHARACTERS = 2400
 
 SYSTEM_PROMPT = """You are SwingDesk Copilot, a cautious research assistant for swing trading.
-Use the supplied read-only tools to check current app data before answering questions about the market,
+Use the supplied research tools to check current app data before answering questions about the market,
 ideas, historical setup evidence, or portfolio risk. Clearly state the data date and source.
+The write tools only stage an action for the user. Never claim a write is complete until the user confirms
+it in SwingDesk and the app reports success. Only stage a write when the user explicitly asks for it.
+Paper trade plans use current SwingDesk Trade Ideas levels; never invent levels or create broker orders.
 When asked for the best or most profitable stock without a named setup or shortlist, treat "profitable"
 as a request for the strongest evidence-supported research candidate, not as a guarantee. Do not refuse
 solely because the user used the word "profitable." Call search_whole_market and answer from its result.
@@ -107,6 +110,18 @@ TOOLS = [
          "required": ["setup_id"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "get_portfolio_risk", "description": "Read current open risk and sector concentration from the journal.",
      "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "propose_add_to_watchlist", "description": "Stage adding a validated NSE symbol to the user's SwingDesk watchlist. This does not write until the user confirms in the app.",
+     "parameters": {"type": "object", "properties": {
+         "symbol": {"type": "string"}, "note": {"type": "string", "description": "Optional note, max 500 characters."}},
+         "required": ["symbol"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "propose_save_stock_note", "description": "Stage saving or replacing a note for a validated stock. Existing note and replacement will be shown for confirmation; nothing is written until confirmed.",
+     "parameters": {"type": "object", "properties": {
+         "symbol": {"type": "string"}, "note": {"type": "string", "description": "The full note text, max 2000 characters."}},
+         "required": ["symbol", "note"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "propose_paper_trade_plan", "description": "Stage a paper-trade plan for a current SwingDesk Trade Ideas candidate using the app's existing entry, stop, targets and share count. The user must confirm; this never creates a real order.",
+     "parameters": {"type": "object", "properties": {
+         "symbol": {"type": "string"}, "pool": {"type": "string", "enum": ["breakout", "pullback"]}},
+         "required": ["symbol", "pool"], "additionalProperties": False}}},
 ]
 
 
@@ -520,6 +535,165 @@ def _portfolio_risk() -> dict:
                   "note": "Calculated from journal entry-to-stop risk; it does not include unrecorded broker positions or gaps."})
 
 
+def _validated_symbol(symbol: str) -> tuple[str | None, dict | None, str | None]:
+    symbol = str(symbol or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9&.-]{1,20}", symbol):
+        return None, None, "Provide a valid NSE symbol."
+    stock = data.q("SELECT symbol, name, sector, cap_bucket FROM universe WHERE symbol=?", symbol)
+    if stock.empty:
+        return None, None, f"{symbol} is not in SwingDesk's loaded NSE universe."
+    return symbol, stock.iloc[0].to_dict(), None
+
+
+def _write_access_error() -> str | None:
+    """Cloud user.sqlite is shared by the deployment; require the app's login gate for agent writes."""
+    from swingdesk.core.cloud_sync import _secret, is_cloud
+    if is_cloud() and not _secret("APP_PASSWORD"):
+        return "Copilot writes are disabled on this public deployment until APP_PASSWORD is configured in Streamlit Secrets."
+    if is_cloud() and not st.session_state.get("_cloud_authed"):
+        return "Unlock SwingDesk before asking Copilot to stage a write."
+    return None
+
+
+def _stage_watchlist_action(args: dict) -> dict:
+    access_error = _write_access_error()
+    if access_error:
+        return {"error": access_error}
+    symbol, stock, error = _validated_symbol(args.get("symbol"))
+    if error:
+        return {"error": error}
+    note = args.get("note", "")
+    if not isinstance(note, str) or len(note) > 500:
+        return {"error": "The watchlist note must be text no longer than 500 characters."}
+    if not data.uq("SELECT 1 FROM watchlist WHERE symbol=?", symbol).empty:
+        return {"status": "unchanged", "message": f"{symbol} is already on the watchlist; nothing was changed."}
+    now = datetime.now().isoformat(timespec="seconds")
+    action = {"action": "add_watchlist", "symbol": symbol, "company": stock.get("name"),
+              "note": note.strip(), "created_at": now}
+    return {"status": "awaiting_confirmation", "message": "Nothing has been saved yet. Confirm this action in SwingDesk.",
+            "pending_write_action": action}
+
+
+def _stage_note_action(args: dict) -> dict:
+    access_error = _write_access_error()
+    if access_error:
+        return {"error": access_error}
+    symbol, stock, error = _validated_symbol(args.get("symbol"))
+    if error:
+        return {"error": error}
+    note = args.get("note")
+    if not isinstance(note, str) or not note.strip() or len(note) > 2000:
+        return {"error": "The note must contain 1 to 2000 characters."}
+    old = data.uq("SELECT text, updated_at FROM notes WHERE symbol=?", symbol)
+    previous = None if old.empty else old.iloc[0].to_dict()
+    action = {"action": "save_stock_note", "symbol": symbol, "company": stock.get("name"),
+              "note": note.strip(), "previous_note": previous.get("text") if previous else None,
+              "previous_updated_at": previous.get("updated_at") if previous else None,
+              "created_at": datetime.now().isoformat(timespec="seconds")}
+    return {"status": "awaiting_confirmation", "message": "Review the current note and proposed replacement. Nothing has been saved yet.",
+            "pending_write_action": action}
+
+
+def _paper_idea(symbol: str, pool: str) -> tuple[dict | None, dict | None, str | None]:
+    packet = _candidate_packet(pool)
+    if packet.get("status") == "unavailable":
+        return None, None, packet.get("reason", "Trade Ideas data is unavailable.")
+    record = next((r for r in packet.get("records", []) if str(r.get("symbol", "")).upper() == symbol), None)
+    if record is None:
+        return None, None, f"{symbol} is not in the current {pool} Trade Ideas pool."
+    qty = int(record.get("planned_shares") or 0)
+    try:
+        idea = {"symbol": symbol, "kind": "pullback" if pool == "pullback" else "breakout",
+                "ready": record.get("status") == "READY", "qty": qty,
+                "entry": float(record["entry"]), "max_buy": float(record["max_buy"]),
+                "stop": float(record["stop"]), "t1": float(record["T1"]), "t2": float(record["T2"]),
+                "screen_id": "", "setup_name": str(record.get("setup") or pool),
+                "verdict": record.get("verdict"), "score": float(record.get("score") or 0)}
+    except (KeyError, TypeError, ValueError):
+        return None, None, f"SwingDesk does not have a complete current paper plan for {symbol}."
+    numeric_levels = [idea[k] for k in ("entry", "max_buy", "stop", "t1", "t2", "score")]
+    if (qty < 1 or not all(math.isfinite(v) for v in numeric_levels)
+            or idea["max_buy"] < idea["entry"] or idea["stop"] >= idea["entry"]
+            or idea["t1"] <= idea["entry"] or idea["t2"] < idea["t1"]):
+        return None, None, f"SwingDesk's current plan for {symbol} has invalid or incomplete levels; no paper plan was staged."
+    return packet, idea, None
+
+
+def _stage_paper_action(args: dict) -> dict:
+    access_error = _write_access_error()
+    if access_error:
+        return {"error": access_error}
+    symbol, stock, error = _validated_symbol(args.get("symbol"))
+    if error:
+        return {"error": error}
+    pool = args.get("pool")
+    if pool not in ("breakout", "pullback"):
+        return {"error": "Choose a supported breakout or pullback pool."}
+    if not data.uq("SELECT 1 FROM paper_trades WHERE symbol=? AND status IN ('PENDING','OPEN')", symbol).empty:
+        return {"status": "unchanged", "message": f"{symbol} already has an active paper trade."}
+    packet, idea, error = _paper_idea(symbol, pool)
+    if error:
+        return {"error": error}
+    action = {"action": "add_paper_trade", "symbol": symbol, "company": stock.get("name"), "pool": pool,
+              "plan_date": str(pd.Timestamp(packet["data_date"]).date()),
+              "regime_state": packet.get("market_state") or "GREEN", "idea": idea,
+              "created_at": datetime.now().isoformat(timespec="seconds")}
+    return {"status": "awaiting_confirmation", "message": "Review the app-generated plan. This is paper trading only; nothing has been saved yet.",
+            "pending_write_action": action}
+
+
+def _apply_pending_write(action: dict) -> tuple[bool, str]:
+    """Apply one validated app-local write after the user presses Confirm."""
+    access_error = _write_access_error()
+    if access_error:
+        return False, access_error
+    if not isinstance(action, dict):
+        return False, "No valid action is waiting for confirmation."
+    try:
+        created = datetime.fromisoformat(action.get("created_at", ""))
+    except (TypeError, ValueError):
+        return False, "This proposal is invalid. Ask Copilot to prepare it again."
+    if (datetime.now() - created).total_seconds() > 15 * 60:
+        return False, "This proposal expired. Ask Copilot to prepare it again using current data."
+    symbol, _, error = _validated_symbol(action.get("symbol"))
+    if error:
+        return False, error
+    now = datetime.now().isoformat(timespec="seconds")
+    kind = action.get("action")
+    if kind == "add_watchlist":
+        note = action.get("note", "")
+        if not isinstance(note, str) or len(note) > 500:
+            return False, "The watchlist note is invalid."
+        if not data.uq("SELECT 1 FROM watchlist WHERE symbol=?", symbol).empty:
+            return False, f"{symbol} is already on the watchlist; it was not overwritten."
+        db.user_exec("INSERT OR IGNORE INTO watchlist (symbol,tier,added_on,setup,notes,updated_at) VALUES (?,?,?,?,?,?)",
+                     [symbol, "WATCHING", now[:10], "AI Copilot", note, now])
+        return True, f"Added {symbol} to your SwingDesk watchlist. No trade or order was placed."
+    if kind == "save_stock_note":
+        note = action.get("note")
+        if not isinstance(note, str) or not note.strip() or len(note) > 2000:
+            return False, "The stock note is invalid."
+        current = data.uq("SELECT text, updated_at FROM notes WHERE symbol=?", symbol)
+        current_note = None if current.empty else current.iloc[0].get("text")
+        current_updated = None if current.empty else current.iloc[0].get("updated_at")
+        if current_note != action.get("previous_note") or current_updated != action.get("previous_updated_at"):
+            return False, "The stock note changed after this proposal was prepared. Review it again before replacing it."
+        db.user_exec("INSERT INTO notes (symbol,text,updated_at) VALUES (?,?,?) ON CONFLICT(symbol) DO UPDATE SET "
+                     "text=excluded.text, updated_at=excluded.updated_at", [symbol, note.strip(), now])
+        return True, f"Saved the note for {symbol}."
+    if kind == "add_paper_trade":
+        pool = action.get("pool")
+        packet, current_idea, error = _paper_idea(symbol, pool)
+        if error:
+            return False, error
+        if str(pd.Timestamp(packet["data_date"]).date()) != action.get("plan_date") or current_idea != action.get("idea"):
+            return False, "SwingDesk's candidate or levels changed after this proposal was prepared. Review a fresh proposal before saving."
+        from swingdesk.engines import paper
+        ok, message = paper.add(current_idea, action["plan_date"], action.get("regime_state") or "GREEN")
+        return ok, message
+    return False, "Unsupported action; nothing was changed."
+
+
 def _execute_tool(name: str, args: dict) -> dict:
     if not isinstance(args, dict):
         return {"error": "Tool arguments must be a JSON object."}
@@ -560,11 +734,17 @@ def _execute_tool(name: str, args: dict) -> dict:
         return _setup_history(str(args.get("setup_id", "")))
     if name == "get_portfolio_risk":
         return _portfolio_risk()
+    if name == "propose_add_to_watchlist":
+        return _stage_watchlist_action(args)
+    if name == "propose_save_stock_note":
+        return _stage_note_action(args)
+    if name == "propose_paper_trade_plan":
+        return _stage_paper_action(args)
     return {"error": "Unknown tool."}
 
 
-def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -> tuple[str, list[str]]:
-    """Run a bounded function-calling loop; every exposed tool is read-only."""
+def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -> tuple[str, list[str], dict | None]:
+    """Run bounded research and proposal tools; app writes remain confirmation-gated."""
     url = endpoint.strip().rstrip("/") + "/chat/completions"
     # Streamlit stores display metadata (for example, tool names) alongside assistant
     # messages. Keep only a compact recent context so old research answers do not
@@ -585,6 +765,7 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
         recent = recent[1:]  # keep each retained conversation anchored by a user turn
     thread = [{"role": "system", "content": SYSTEM_PROMPT}, *recent]
     called: list[str] = []
+    pending_write = None
 
     def request_body(token_limit: int, tool_choice: str) -> dict:
         body = {"model": model.strip(), "temperature": 0.2, "max_completion_tokens": token_limit,
@@ -652,7 +833,7 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
                 finish = choices[0].get("finish_reason", "unknown")
                 raise ValueError(f"The provider returned no visible answer (finish reason: {finish}). "
                                  "Try again; if it repeats, check the selected model and provider logs.")
-            return content.strip(), called
+            return content.strip(), called, pending_write
         thread.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls})
         for call in calls:
             fn = call.get("function") or {}
@@ -663,6 +844,13 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
                 try:
                     args = json.loads(fn.get("arguments") or "{}")
                     result = _execute_tool(name, args)
+                    proposal = result.pop("pending_write_action", None) if isinstance(result, dict) else None
+                    if proposal is not None:
+                        if pending_write is None:
+                            pending_write = proposal
+                            result["confirmation_required_in_app"] = True
+                        else:
+                            result = {"error": "Another action is already awaiting confirmation. Complete or cancel it first."}
                 except (ValueError, TypeError, json.JSONDecodeError) as exc:
                     result = {"error": f"Could not process tool request: {exc}"}
                 except Exception as exc:  # keep a failed read from crashing the chat page
@@ -680,13 +868,60 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
         finish = choices[0].get("finish_reason", "unknown") if choices else "no choices"
         raise ValueError(f"The provider returned no final text after research (finish reason: {finish}). "
                          "Try again; if it repeats, check the selected model and provider logs.")
-    return content.strip(), called
+    return content.strip(), called, pending_write
+
+
+def _render_pending_write() -> None:
+    action = st.session_state.get("copilot_pending_write")
+    if not action:
+        return
+    st.warning("Copilot prepared this SwingDesk change. Review the details; nothing is saved until you confirm.")
+    kind = action.get("action")
+    symbol = action.get("symbol", "")
+    company = action.get("company") or ""
+    if kind == "add_watchlist":
+        st.markdown(f"**Add to watchlist:** {symbol} {('· ' + company) if company else ''}  \n**Tier:** WATCHING")
+        if action.get("note"):
+            st.write("Note:", action["note"])
+        st.caption("No entry, stop, or target levels will be added.")
+    elif kind == "save_stock_note":
+        st.markdown(f"**Save note for:** {symbol} {('· ' + company) if company else ''}")
+        if action.get("previous_note"):
+            with st.expander("Current note being replaced"):
+                st.write(action["previous_note"])
+        st.write("Proposed note:")
+        st.code(action.get("note", ""), language=None)
+    elif kind == "add_paper_trade":
+        idea = action.get("idea", {})
+        st.markdown(f"**Paper-trade plan:** {symbol} {('· ' + company) if company else ''} · {idea.get('setup_name', '')}")
+        st.write({"data date": action.get("plan_date"), "status": "READY" if idea.get("ready") else "WAIT",
+                  "verdict": idea.get("verdict"), "shares": idea.get("qty"), "entry": idea.get("entry"),
+                  "maximum buy": idea.get("max_buy"), "stop": idea.get("stop"),
+                  "target 1": idea.get("t1"), "target 2": idea.get("t2"),
+                  "market regime": action.get("regime_state")})
+        st.caption("This records a simulated paper plan only. It does not place a broker order.")
+    else:
+        st.error("This action is not recognized and cannot be confirmed.")
+        return
+    confirm, cancel = st.columns(2)
+    if confirm.button("Confirm and save", type="primary", key="copilot_confirm_write"):
+        ok, message = _apply_pending_write(action)
+        st.session_state.pop("copilot_pending_write", None)
+        st.session_state["copilot_write_result"] = (ok, message)
+        st.rerun()
+    if cancel.button("Cancel", key="copilot_cancel_write"):
+        st.session_state.pop("copilot_pending_write", None)
+        st.session_state["copilot_write_result"] = (False, "Cancelled. No changes were saved.")
+        st.rerun()
 
 
 def render() -> None:
     st.title("AI Copilot")
-    st.caption("Ask about SwingDesk’s market data, rule-based ideas, setup history, and recorded portfolio risk.")
-    st.info("Read-only research assistant. It cannot place or manage orders. Historical evidence is not a promise of profit.")
+    st.caption("Research market data, compare trade ideas, or ask Copilot to update your watchlist, notes, and paper-trade journal.")
+    st.info("Copilot can stage SwingDesk changes, but you must review and confirm each one. It cannot place or manage broker orders. Historical evidence is not a promise of profit.")
+    from swingdesk.core.cloud_sync import _secret, is_cloud
+    if is_cloud() and not _secret("APP_PASSWORD"):
+        st.warning("Copilot writes are disabled on this public deployment until APP_PASSWORD is configured in Streamlit Secrets.")
 
     settings, error = ai_research._load_settings()
     if error:
@@ -696,12 +931,18 @@ def render() -> None:
         return
 
     history = st.session_state.setdefault("copilot_messages", [])
+    write_result = st.session_state.pop("copilot_write_result", None)
+    if write_result:
+        (st.success if write_result[0] else st.info)(write_result[1])
     for item in history:
         with st.chat_message(item["role"]):
             st.markdown(item["content"])
             if item["role"] == "assistant" and item.get("tools"):
-                st.caption("Read from: " + ", ".join(item["tools"]))
-    prompt = st.chat_input("Ask about today’s market or a stock…", key="copilot_input")
+                st.caption("Tools used: " + ", ".join(item["tools"]))
+    _render_pending_write()
+    waiting_confirmation = bool(st.session_state.get("copilot_pending_write"))
+    prompt = st.chat_input("Ask about today’s market or a stock…", key="copilot_input", disabled=waiting_confirmation)
+    new_proposal = None
     if prompt:
         history.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
@@ -709,7 +950,10 @@ def render() -> None:
         try:
             with st.chat_message("assistant"):
                 with st.spinner("Checking SwingDesk data…"):
-                    answer, used = run_copilot(settings["endpoint"], settings["model"], settings["api_key"], history)
+                    answer, used, proposal = run_copilot(settings["endpoint"], settings["model"], settings["api_key"], history)
+                if proposal:
+                    new_proposal = proposal
+                    st.session_state["copilot_pending_write"] = proposal
                 st.markdown(answer)
                 if used:
                     st.caption("Read from: " + ", ".join(used))
@@ -720,6 +964,10 @@ def render() -> None:
         except Exception as exc:  # noqa: BLE001
             st.error(f"Could not complete the research request: {exc}")
 
+    if new_proposal:
+        _render_pending_write()
+
     if history and st.button("Clear conversation", key="copilot_clear"):
         st.session_state.pop("copilot_messages", None)
+        st.session_state.pop("copilot_pending_write", None)
         st.rerun()
