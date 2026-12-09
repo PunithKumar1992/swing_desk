@@ -197,7 +197,7 @@ def _candidate_evidence(day, regime, kind: str = "breakout") -> tuple[pd.DataFra
     candidates["_agent_rank"] = ideas.rank_score(candidates, histories)
     candidates = candidates.sort_values("_agent_rank", ascending=False).reset_index(drop=True)
     records = []
-    for row in candidates.to_dict("records"):
+    for rank, row in enumerate(candidates.to_dict("records"), 1):
         h = histories.get(row["screen_id"], {})
         days_to_results = None
         if pd.notna(row.get("next_results")):
@@ -207,9 +207,10 @@ def _candidate_evidence(day, regime, kind: str = "breakout") -> tuple[pd.DataFra
         loss_at_stop = round(max(0, planned_shares * (float(row["entry"]) - float(row["stop"]))), 0)
         configured_capital = float(config.get("risk.capital"))
         records.append({
-            "symbol": row["symbol"], "setup": row["setup_name"],
+            "symbol": row["symbol"], "setup": row["setup_name"], "candidate_rank": rank,
             "status": "READY" if row["ready"] else "WAIT", "verdict": row["verdict"],
-            "score": round(row["score"], 1), "sector": row["sector"], "rotation": row["quadrant"], "RS": row["rs"],
+            "score": round(row["score"], 1), "sector": row["sector"], "cap_bucket": row["cap"],
+            "rotation": row["quadrant"], "RS": row["rs"],
             "close": row["close"], "entry": row["entry"], "stop": row["stop"], "max_buy": row["max_buy"],
             "T1": row["t1"], "T2": row["t2"], "stop_distance_pct": round(row["risk_pct"], 1),
             "planned_shares": planned_shares,
