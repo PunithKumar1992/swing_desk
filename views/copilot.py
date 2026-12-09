@@ -172,13 +172,24 @@ def _execute_tool(name: str, args: dict) -> dict:
 def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -> tuple[str, list[str]]:
     """Run a bounded function-calling loop; every exposed tool is read-only."""
     url = endpoint.strip().rstrip("/") + "/chat/completions"
-    thread = [{"role": "system", "content": SYSTEM_PROMPT}, *messages[-MAX_HISTORY_MESSAGES:]]
+    recent = messages[-MAX_HISTORY_MESSAGES:]
+    if recent and recent[0].get("role") == "assistant":
+        recent = recent[1:]  # keep each retained conversation anchored by a user turn
+    thread = [{"role": "system", "content": SYSTEM_PROMPT}, *recent]
     called: list[str] = []
+
+    def request_body(token_limit: int, tool_choice: str) -> dict:
+        body = {"model": model.strip(), "temperature": 0.2, "max_completion_tokens": token_limit,
+                "messages": thread, "tools": TOOLS, "tool_choice": tool_choice}
+        # GPT-OSS spends completion tokens on reasoning; match the settings already used by AI Research.
+        if model.strip().lower().startswith("openai/gpt-oss-"):
+            body.update({"reasoning_effort": "low", "include_reasoning": False})
+        return body
+
     for _ in range(MAX_TOOL_ROUNDS):
         response = requests.post(url, headers={"Authorization": f"Bearer {api_key.strip()}",
                                                "Content-Type": "application/json"},
-                                 json={"model": model.strip(), "temperature": 0.2, "max_completion_tokens": 1400,
-                                       "messages": thread, "tools": TOOLS, "tool_choice": "auto"}, timeout=90)
+                                 json=request_body(1800, "auto"), timeout=90)
         response.raise_for_status()
         choices = response.json().get("choices") or []
         if not choices:
@@ -188,7 +199,9 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
         if not calls:
             content = message.get("content")
             if not isinstance(content, str) or not content.strip():
-                raise ValueError("The model returned an empty answer.")
+                finish = choices[0].get("finish_reason", "unknown")
+                raise ValueError(f"The provider returned no visible answer (finish reason: {finish}). "
+                                 "Try again; if it repeats, check the selected model and provider logs.")
             return content.strip(), called
         thread.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls})
         for call in calls:
@@ -212,13 +225,14 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
     # If the tool budget is exhausted, ask for a grounded summary without giving another tool round.
     response = requests.post(url, headers={"Authorization": f"Bearer {api_key.strip()}",
                                            "Content-Type": "application/json"},
-                             json={"model": model.strip(), "temperature": 0.2, "max_completion_tokens": 1000,
-                                   "messages": thread, "tool_choice": "none"}, timeout=90)
+                             json=request_body(1200, "none"), timeout=90)
     response.raise_for_status()
     choices = response.json().get("choices") or []
     content = choices[0].get("message", {}).get("content") if choices else None
     if not isinstance(content, str) or not content.strip():
-        raise ValueError("The model did not return a final answer after using its research tools.")
+        finish = choices[0].get("finish_reason", "unknown") if choices else "no choices"
+        raise ValueError(f"The provider returned no final text after research (finish reason: {finish}). "
+                         "Try again; if it repeats, check the selected model and provider logs.")
     return content.strip(), called
 
 
