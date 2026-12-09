@@ -214,7 +214,8 @@ def _candidate_evidence(day, regime, kind: str = "breakout") -> tuple[pd.DataFra
             "ext_atr": round(ext, 1) if ext is not None and pd.notna(ext) else None,
             "atr_pct": round(row["atr_pct"], 1),
             "setup_history": {"trades": int(h.get("trades") or 0), "win_pct": h.get("win"),
-                              "expectancy_R": h.get("exp"), "profit_factor": h.get("pf")},
+                              "expectancy_R": h.get("exp"), "profit_factor": h.get("pf"),
+                              "expectancy_ci90_low_R": h.get("ci_lo"), "expectancy_ci90_high_R": h.get("ci_hi")},
             "days_to_results": days_to_results,
             "days_since_breakout": _num(row.get("days_since_brk")), "dist_from_zone_pct": _num(row.get("dist_pct"), 1),
             "candle": row.get("candle") if isinstance(row.get("candle"), str) else None,
@@ -241,8 +242,9 @@ def _row(r: dict) -> list:
 
 
 _RULES = (
-    "HOUSE RULES learned from backtesting ~9,000 signals on this data: (1) a setup with fewer than 30 past trades or "
-    "non-positive expectancy has NO proven edge (verdict PAPER); only verdict TRADE has one; (2) stops tighter than 4% "
+    "HOUSE RULES: (1) a setup needs at least 100 past trades, positive expectancy, and a positive lower bound of its "
+    "90% bootstrap interval before SwingDesk can label it TRADE; otherwise it is PAPER unless negative expectancy is "
+    "strongly supported (NO TRADE); (2) stops tighter than 4% "
     "and RS below 80 did worse; (3) ext_atr above 3 means the stock is already stretched; (4) results within ~8 trading "
     "days is event risk; (5) a WAIT status means the buy price has not been reached; (6) regime RED means no new buys. "
 )
@@ -348,12 +350,13 @@ def _multi_review(endpoint: str, model: str, api_key: str, day, regime,
         if sid not in setup_names:
             continue
         n = int(h.get("trades") or 0)
-        proven = n >= ideas.MIN_PROVEN_TRADES
+        proven = n >= ideas.MIN_PROVEN_TRADES and (h.get("ci_lo") is not None) and h.get("ci_lo") > 0
         stat_rows.append({"setup": setup_names[sid], "sample trades": n,
                           "historical win rate %": h.get("win"), "expectancy R": h.get("exp"),
+                          "expectancy 90% CI R": [h.get("ci_lo"), h.get("ci_hi")],
                           "profit factor": h.get("pf"),
                           "evidence": ("proven edge" if proven and (h.get("exp") or 0) > 0
-                                       else "usable sample, no edge" if proven
+                                        else "large sample, edge not confirmed" if n >= ideas.MIN_PROVEN_TRADES
                                        else "small sample — insufficient evidence")})
     qty_by_symbol = candidates.set_index("symbol")["qty"].to_dict() if not candidates.empty else {}
     plans = {r["symbol"]: {**{k: r[k] for k in ("status", "setup", "entry", "max_buy", "stop", "T1", "T2", "risk_pct")},

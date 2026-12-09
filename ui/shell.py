@@ -153,7 +153,7 @@ def _is_demo() -> bool:
         return False
 
 
-BEGINNER_PAGES = [("Start here", ["ideas"]), ("Market", ["pulse"]), ("Research", ["analysis"]),
+BEGINNER_PAGES = [("Start here", ["ideas", "copilot"]), ("Market", ["pulse"]), ("Research", ["analysis"]),
                   ("Trade", ["plan"]), ("Review", ["lab", "gym", "data"])]
 
 
@@ -185,7 +185,7 @@ def mode_and_glossary() -> None:
     from .glossary import TERMS
     with st.sidebar:
         st.toggle("Beginner mode", key="simple_mode", on_change=_save_simple,
-                  help="Shows only the 7 pages a beginner needs. Turn off to see every page.")
+                  help="Shows a shorter set of pages for beginners. Turn off to see every page.")
         with st.popover("Words explained", icon=":material/menu_book:", width="stretch"):
             for term, text in TERMS.items():
                 st.markdown(f"**{term}** — {text}")
