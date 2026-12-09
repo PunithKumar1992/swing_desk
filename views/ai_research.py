@@ -432,16 +432,20 @@ def render() -> None:
     """Render an optional AI explanation for existing Trade Ideas candidates."""
     st.title("AI Research")
     st.caption(
-        "AI explanation of existing SwingDesk Trade Ideas. It does not create signals "
-        "or change trade plans; independently verify every claim."
+        "AI research over SwingDesk's own data and rules. It never places orders and cannot override the app's "
+        "trade plans or hard rules; independently verify every claim. Not investment advice."
     )
 
     settings, settings_error = _load_settings()
-    pool = st.radio("Candidate pool", ["Pullback · confirmed retest", "Breakout"], horizontal=True, key="ai_pool",
-                    help="Pullback lists only stocks that broke out, pulled back to the zone and printed a reversal candle. "
-                         "Breakout is the original list.")
+    copilot_tab_, analyze_tab, agents_tab, config_tab = st.tabs(["AI Copilot", "Analyze ideas", "Bull / Bear / Judge", "Configuration"])
+    with copilot_tab_:
+        from views import copilot_tab
+        copilot_tab.render(settings)
+    with st.sidebar:
+        pool = st.radio("AI Research candidate pool", ["Pullback · confirmed retest", "Breakout"], key="ai_pool",
+                        help="Used by the Analyze ideas and Bull / Bear / Judge tabs. Pullback lists only stocks that broke "
+                             "out, pulled back to the zone and printed a reversal candle. Breakout is the original list.")
     kind = "pullback" if pool.startswith("Pullback") else "breakout"
-    analyze_tab, agents_tab, config_tab = st.tabs(["Analyze ideas", "Bull / Bear / Judge", "Configuration"])
     with config_tab:
         st.subheader("LLM provider settings")
         st.caption("Settings are saved locally. On Windows, the API key is encrypted for your Windows user account.")
