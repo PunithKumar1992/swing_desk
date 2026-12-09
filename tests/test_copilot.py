@@ -473,3 +473,25 @@ def test_history_is_trimmed_and_text_only():
     msgs = post.bodies[0]["messages"]
     assert len(msgs) == 1 + agent.HISTORY_TURNS + 1 and msgs[-1]["content"] == "q"
     assert agent.history_text({"decision": "NO TRADE", "picks": [], "summary": "RED"}, "").startswith("Decision: NO TRADE")
+
+
+BAD_TOOL = Resp(400, {"error": {"message": "Tool call validation failed: attempted to call tool "
+                                "'get_market_regime<|channel|>commentary' which was not in request.tools",
+                                "code": "tool_use_failed"}})
+
+
+def test_malformed_tool_call_400_is_retried():
+    post = Script(BAD_TOOL, text_msg("ok"))
+    assert agent.ask(S, [], "q", tools.Context(), post=post).answer == "ok" and len(post.bodies) == 2
+
+
+def test_malformed_tool_call_400_gives_a_clear_error():
+    with pytest.raises(agent.CopilotError) as e:
+        agent.ask(S, [], "q", tools.Context(), post=Script(BAD_TOOL, BAD_TOOL, BAD_TOOL))
+    assert e.value.kind == "bad_tool_call" and "gpt-oss-120b" in str(e.value)
+
+
+def test_leaked_channel_tag_in_tool_name_is_stripped(fake):
+    post = Script(tool_msg(("get_market_regime<|channel|>commentary", {})), text_msg("GREEN"))
+    res = agent.ask(S, [], "q", tools.Context(), post=post)
+    assert res.trace[0]["tool"] == "get_market_regime" and res.trace[0]["ok"]

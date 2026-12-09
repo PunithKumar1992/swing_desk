@@ -91,6 +91,12 @@ def _detail(resp) -> str:
         return (resp.text or "")[:300]
 
 
+def _bad_tool_call(resp) -> bool:
+    """Groq's 400 for a model-generated tool call it could not validate (code tool_use_failed)."""
+    text = (resp.text or "").lower()
+    return "tool_use_failed" in text or "tool call validation failed" in text
+
+
 def _post(s: Settings, body: dict, post=requests.post) -> dict:
     """One chat-completions call with retries for rate limits and server errors."""
     url = s.endpoint.strip().rstrip("/") + "/chat/completions"
@@ -120,6 +126,13 @@ def _post(s: Settings, body: dict, post=requests.post) -> dict:
         if code >= 500 and attempt < 1:
             time.sleep(1.5)
             continue
+        if code == 400 and _bad_tool_call(resp):
+            # gpt-oss sometimes garbles a tool name (e.g. "name<|channel|>commentary") and Groq rejects the whole
+            # generation. The output is sampled, so a fresh attempt usually succeeds.
+            if attempt < 2:
+                continue
+            raise CopilotError("The model kept producing malformed tool calls (a known gpt-oss issue). Try again, or set "
+                               "the model to openai/gpt-oss-120b in Configuration / AI_MODEL.", "bad_tool_call")
         if code == 429:
             raise CopilotError("The provider's rate limit was reached. Wait a minute and try again.", "rate_limit")
         raise CopilotError(f"Provider error HTTP {code}: {_detail(resp)}", "provider" if code >= 500 else "request")
@@ -215,7 +228,7 @@ def ask(s: Settings, history: list[dict], question: str, ctx: tools.Context, pos
         finished = False
         for call in calls:
             fn = (call.get("function") or {})
-            name, args = fn.get("name", ""), _args(fn.get("arguments"))
+            name, args = str(fn.get("name", "")).split("<|")[0].strip(), _args(fn.get("arguments"))  # drop leaked tags
             t0 = clock()
             if name == tools.FINAL_TOOL:
                 tools.prepare_review(ctx)
