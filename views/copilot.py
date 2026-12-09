@@ -27,6 +27,8 @@ ideas, historical setup evidence, or portfolio risk. Clearly state the data date
 The write tools only stage an action for the user. Never claim a write is complete until the user confirms
 it in SwingDesk and the app reports success. Only stage a write when the user explicitly asks for it.
 Paper trade plans use current SwingDesk Trade Ideas levels; never invent levels or create broker orders.
+Removing a stock deletes its watchlist row and attached watchlist fields; separate Stock Analysis notes
+and paper-trade history remain.
 When asked for the best or most profitable stock without a named setup or shortlist, treat "profitable"
 as a request for the strongest evidence-supported research candidate, not as a guarantee. Do not refuse
 solely because the user used the word "profitable." Call search_whole_market and answer from its result.
@@ -113,6 +115,9 @@ TOOLS = [
     {"type": "function", "function": {"name": "propose_add_to_watchlist", "description": "Stage adding a validated NSE symbol to the user's SwingDesk watchlist. This does not write until the user confirms in the app.",
      "parameters": {"type": "object", "properties": {
          "symbol": {"type": "string"}, "note": {"type": "string", "description": "Optional note, max 500 characters."}},
+         "required": ["symbol"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "propose_remove_from_watchlist", "description": "Stage removal of a validated stock's watchlist row and attached fields. The existing row will be shown for confirmation; separate Stock Analysis notes and paper trades are preserved.",
+     "parameters": {"type": "object", "properties": {"symbol": {"type": "string"}},
          "required": ["symbol"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "propose_save_stock_note", "description": "Stage saving or replacing a note for a validated stock. Existing note and replacement will be shown for confirmation; nothing is written until confirmed.",
      "parameters": {"type": "object", "properties": {
@@ -574,6 +579,22 @@ def _stage_watchlist_action(args: dict) -> dict:
             "pending_write_action": action}
 
 
+def _stage_watchlist_remove(args: dict) -> dict:
+    access_error = _write_access_error()
+    if access_error:
+        return {"error": access_error}
+    symbol, stock, error = _validated_symbol(args.get("symbol"))
+    if error:
+        return {"error": error}
+    row = data.uq("SELECT symbol,tier,pivot,stop,target,setup,notes,updated_at FROM watchlist WHERE symbol=?", symbol)
+    if row.empty:
+        return {"status": "unchanged", "message": f"{symbol} is not on the watchlist; nothing was removed."}
+    action = {"action": "remove_watchlist", "symbol": symbol, "company": stock.get("name"),
+              "watchlist_snapshot": _safe(row.iloc[0].to_dict()), "created_at": datetime.now().isoformat(timespec="seconds")}
+    return {"status": "awaiting_confirmation", "message": "Review the watchlist entry. Nothing has been removed yet.",
+            "pending_write_action": action}
+
+
 def _stage_note_action(args: dict) -> dict:
     access_error = _write_access_error()
     if access_error:
@@ -669,6 +690,20 @@ def _apply_pending_write(action: dict) -> tuple[bool, str]:
         db.user_exec("INSERT OR IGNORE INTO watchlist (symbol,tier,added_on,setup,notes,updated_at) VALUES (?,?,?,?,?,?)",
                      [symbol, "WATCHING", now[:10], "AI Copilot", note, now])
         return True, f"Added {symbol} to your SwingDesk watchlist. No trade or order was placed."
+    if kind == "remove_watchlist":
+        snapshot = action.get("watchlist_snapshot")
+        if not isinstance(snapshot, dict) or snapshot.get("symbol") != symbol:
+            return False, "This removal proposal is invalid. Ask Copilot to prepare it again."
+        current = data.uq("SELECT symbol,tier,pivot,stop,target,setup,notes,updated_at FROM watchlist WHERE symbol=?", symbol)
+        if current.empty or _safe(current.iloc[0].to_dict()) != snapshot:
+            return False, "The watchlist entry changed after this proposal was prepared. Review it again before removing it."
+        db.user_exec("DELETE FROM watchlist WHERE symbol=? AND tier IS ? AND pivot IS ? AND stop IS ? AND target IS ? "
+                     "AND setup IS ? AND notes IS ? AND updated_at IS ?",
+                     [symbol, snapshot.get("tier"), snapshot.get("pivot"), snapshot.get("stop"), snapshot.get("target"),
+                      snapshot.get("setup"), snapshot.get("notes"), snapshot.get("updated_at")])
+        if not data.uq("SELECT 1 FROM watchlist WHERE symbol=?", symbol).empty:
+            return False, "The watchlist entry changed during confirmation; nothing was removed. Review it again."
+        return True, f"Removed {symbol} from the watchlist, including its attached watchlist levels and note. Separate stock notes and paper-trade history were kept."
     if kind == "save_stock_note":
         note = action.get("note")
         if not isinstance(note, str) or not note.strip() or len(note) > 2000:
@@ -736,6 +771,8 @@ def _execute_tool(name: str, args: dict) -> dict:
         return _portfolio_risk()
     if name == "propose_add_to_watchlist":
         return _stage_watchlist_action(args)
+    if name == "propose_remove_from_watchlist":
+        return _stage_watchlist_remove(args)
     if name == "propose_save_stock_note":
         return _stage_note_action(args)
     if name == "propose_paper_trade_plan":
@@ -750,10 +787,12 @@ def _explicit_write_tool(messages: list[dict]) -> str | None:
     text = last_user.casefold().strip()
     if re.match(r"^(how|what|why|where|when)\b", text) or re.search(r"\bhow (do|can|to)\b", text):
         return None
-    action = r"\b(add|put|save|write|update|replace|create|prepare|record|log)\b"
+    action = r"\b(add|put|save|write|update|replace|create|prepare|record|log|remove|delete)\b"
     if not re.search(action, text):
         return None
     if "watchlist" in text:
+        if re.search(r"\b(remove|delete)\b", text):
+            return "propose_remove_from_watchlist"
         return "propose_add_to_watchlist"
     if "paper" in text and ("trade" in text or "plan" in text):
         return "propose_paper_trade_plan"
@@ -916,6 +955,12 @@ def _render_pending_write() -> None:
         if action.get("note"):
             st.write("Note:", action["note"])
         st.caption("No entry, stop, or target levels will be added.")
+    elif kind == "remove_watchlist":
+        row = action.get("watchlist_snapshot", {})
+        st.markdown(f"**Remove from watchlist:** {symbol} {('· ' + company) if company else ''}")
+        st.write({"tier": row.get("tier"), "setup": row.get("setup"), "pivot": row.get("pivot"),
+                  "stop": row.get("stop"), "target": row.get("target"), "note": row.get("notes")})
+        st.caption("The watchlist entry, attached levels, and watchlist note will be removed. Separate stock notes and paper-trade history will remain.")
     elif kind == "save_stock_note":
         st.markdown(f"**Save note for:** {symbol} {('· ' + company) if company else ''}")
         if action.get("previous_note"):
