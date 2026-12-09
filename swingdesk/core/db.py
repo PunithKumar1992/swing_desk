@@ -30,7 +30,10 @@ CREATE TABLE IF NOT EXISTS universe (
 CREATE TABLE IF NOT EXISTS symbol_map (old_symbol VARCHAR, new_symbol VARCHAR, change_date DATE);
 CREATE TABLE IF NOT EXISTS fundamentals (
     symbol VARCHAR PRIMARY KEY, pe DOUBLE, eps_ttm DOUBLE, mcap DOUBLE, promoter_pct DOUBLE,
-    updated_on DATE);
+    total_debt DOUBLE, total_cash DOUBLE, debt_to_equity DOUBLE, current_ratio DOUBLE, quick_ratio DOUBLE,
+    return_on_equity DOUBLE, return_on_assets DOUBLE, profit_margin DOUBLE, operating_margin DOUBLE,
+    revenue_growth DOUBLE, earnings_growth DOUBLE, free_cash_flow DOUBLE, total_revenue DOUBLE,
+    fundamentals_source VARCHAR, updated_on DATE);
 CREATE TABLE IF NOT EXISTS quarterly_results (
     symbol VARCHAR, quarter VARCHAR, sales DOUBLE, sales_chg_pct DOUBLE, eps DOUBLE,
     eps_chg_pct DOUBLE, is_annual BOOLEAN);
@@ -257,7 +260,12 @@ def init_market() -> None:
 
 def _migrate(con: duckdb.DuckDBPyConnection) -> None:
     """Add columns introduced after a database was first created."""
-    want = {"adj_factors": {"status": "VARCHAR"}}
+    want = {"adj_factors": {"status": "VARCHAR"}, "fundamentals": {
+        "total_debt": "DOUBLE", "total_cash": "DOUBLE", "debt_to_equity": "DOUBLE",
+        "current_ratio": "DOUBLE", "quick_ratio": "DOUBLE", "return_on_equity": "DOUBLE",
+        "return_on_assets": "DOUBLE", "profit_margin": "DOUBLE", "operating_margin": "DOUBLE",
+        "revenue_growth": "DOUBLE", "earnings_growth": "DOUBLE", "free_cash_flow": "DOUBLE",
+        "total_revenue": "DOUBLE", "fundamentals_source": "VARCHAR"}}
     for tbl, cols in want.items():
         have = {r[0] for r in con.execute(f"DESCRIBE {tbl}").fetchall()}
         for c, t in cols.items():

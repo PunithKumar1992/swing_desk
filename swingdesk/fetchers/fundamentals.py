@@ -33,9 +33,21 @@ def load_exports(con: duckdb.DuckDBPyConnection) -> int:
     f = folder / "fundamentals.csv"
     if f.exists():
         df = pd.read_csv(f)
-        df["updated_on"] = date.today()
+        if "updated_on" not in df.columns and "as_of_date" in df.columns:
+            df["updated_on"] = df["as_of_date"]
+        if "updated_on" not in df.columns:
+            # Do not make an undated export look current just because it was imported today.
+            df["updated_on"] = pd.NaT
+        df["updated_on"] = pd.to_datetime(df["updated_on"], errors="coerce").dt.date
+        if "fundamentals_source" not in df.columns:
+            df["fundamentals_source"] = "CSV export; source date must be supplied separately"
+        else:
+            df["fundamentals_source"] = df["fundamentals_source"].fillna("CSV export; source date must be supplied separately")
         n += db.replace_rows(con, "fundamentals", df[[c for c in df.columns if c in
-                             ("symbol", "pe", "eps_ttm", "mcap", "promoter_pct", "updated_on")]], ["symbol"])
+                             ("symbol", "pe", "eps_ttm", "mcap", "promoter_pct", "total_debt", "total_cash",
+                              "debt_to_equity", "current_ratio", "quick_ratio", "return_on_equity", "return_on_assets",
+                              "profit_margin", "operating_margin", "revenue_growth", "earnings_growth", "free_cash_flow",
+                              "total_revenue", "fundamentals_source", "updated_on")]], ["symbol"])
     q = folder / "quarterly.csv"
     if q.exists():
         df = pd.read_csv(q)
@@ -75,6 +87,13 @@ def refresh_yfinance(con: duckdb.DuckDBPyConnection, force: bool = False) -> int
             info = t.info or {}
             fund.append({"symbol": s, "pe": info.get("trailingPE"), "eps_ttm": info.get("trailingEps"),
                          "mcap": info.get("marketCap"), "promoter_pct": (info.get("heldPercentInsiders") or np.nan) * 100,
+                         "total_debt": info.get("totalDebt"), "total_cash": info.get("totalCash"),
+                         "debt_to_equity": info.get("debtToEquity"), "current_ratio": info.get("currentRatio"),
+                         "quick_ratio": info.get("quickRatio"), "return_on_equity": info.get("returnOnEquity"),
+                         "return_on_assets": info.get("returnOnAssets"), "profit_margin": info.get("profitMargins"),
+                         "operating_margin": info.get("operatingMargins"), "revenue_growth": info.get("revenueGrowth"),
+                         "earnings_growth": info.get("earningsGrowth"), "free_cash_flow": info.get("freeCashflow"),
+                         "total_revenue": info.get("totalRevenue"), "fundamentals_source": "Yahoo Finance via yfinance",
                          "updated_on": date.today()})
             for annual, stmt in ((False, t.quarterly_income_stmt), (True, t.income_stmt)):
                 if stmt is None or stmt.empty:
