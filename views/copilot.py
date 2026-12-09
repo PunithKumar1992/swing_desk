@@ -743,6 +743,25 @@ def _execute_tool(name: str, args: dict) -> dict:
     return {"error": "Unknown tool."}
 
 
+def _explicit_write_tool(messages: list[dict]) -> str | None:
+    """Route explicit write commands through their action tool instead of model free-text."""
+    last_user = next((m.get("content", "") for m in reversed(messages)
+                      if m.get("role") == "user" and isinstance(m.get("content", ""), str)), "")
+    text = last_user.casefold().strip()
+    if re.match(r"^(how|what|why|where|when)\b", text) or re.search(r"\bhow (do|can|to)\b", text):
+        return None
+    action = r"\b(add|put|save|write|update|replace|create|prepare|record|log)\b"
+    if not re.search(action, text):
+        return None
+    if "watchlist" in text:
+        return "propose_add_to_watchlist"
+    if "paper" in text and ("trade" in text or "plan" in text):
+        return "propose_paper_trade_plan"
+    if "note" in text and re.search(r"\b(save|write|update|replace|add|record)\b", text):
+        return "propose_save_stock_note"
+    return None
+
+
 def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -> tuple[str, list[str], dict | None]:
     """Run bounded research and proposal tools; app writes remain confirmation-gated."""
     url = endpoint.strip().rstrip("/") + "/chat/completions"
@@ -766,8 +785,9 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
     thread = [{"role": "system", "content": SYSTEM_PROMPT}, *recent]
     called: list[str] = []
     pending_write = None
+    forced_write_tool = _explicit_write_tool(messages)
 
-    def request_body(token_limit: int, tool_choice: str) -> dict:
+    def request_body(token_limit: int, tool_choice: str | dict) -> dict:
         body = {"model": model.strip(), "temperature": 0.2, "max_completion_tokens": token_limit,
                 "messages": thread, "tools": TOOLS, "tool_choice": tool_choice}
         # GPT-OSS spends completion tokens on reasoning; match the settings already used by AI Research.
@@ -820,8 +840,10 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
         detail = detail[:700]
         raise ValueError(f"AI provider rejected the request (HTTP {response.status_code}): {detail}")
 
-    for _ in range(MAX_TOOL_ROUNDS):
-        response = post_completion(request_body(900, "auto"))
+    for round_index in range(MAX_TOOL_ROUNDS):
+        tool_choice = ({"type": "function", "function": {"name": forced_write_tool}}
+                       if forced_write_tool and round_index == 0 else "auto")
+        response = post_completion(request_body(900, tool_choice))
         choices = response.json().get("choices") or []
         if not choices:
             raise ValueError("The model returned no response.")
@@ -829,6 +851,8 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
         calls = message.get("tool_calls") or []
         if not calls:
             content = message.get("content")
+            if forced_write_tool:
+                return "Copilot did not prepare the requested action. Nothing was saved; please try the request again.", called, None
             if not isinstance(content, str) or not content.strip():
                 finish = choices[0].get("finish_reason", "unknown")
                 raise ValueError(f"The provider returned no visible answer (finish reason: {finish}). "
@@ -838,6 +862,8 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
         for call in calls:
             fn = call.get("function") or {}
             name = fn.get("name", "")
+            if forced_write_tool and round_index == 0 and name != forced_write_tool:
+                return "Copilot did not call the required write tool. Nothing was saved; please try again.", called, None
             if len(called) >= MAX_TOOL_CALLS:
                 result = {"error": "Tool-call budget reached; summarize using the evidence already retrieved."}
             else:
@@ -856,6 +882,12 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
                 except Exception as exc:  # keep a failed read from crashing the chat page
                     result = {"error": f"Tool failed: {type(exc).__name__}: {exc}"}
             called.append(name or "unknown")
+            if forced_write_tool and round_index == 0:
+                if pending_write:
+                    return (f"Prepared the requested {pending_write['action'].replace('_', ' ')} for {pending_write['symbol']}. "
+                            "It has not been saved. Review the confirmation card below and choose Confirm and save or Cancel."), called, pending_write
+                message = result.get("message") or result.get("error") or "The request could not be prepared. No changes were made."
+                return str(message), called, None
             thread.append({"role": "tool", "tool_call_id": call.get("id", ""),
                            "content": json.dumps(_safe(result), ensure_ascii=False, default=str, allow_nan=False)})
         if len(called) >= MAX_TOOL_CALLS:
