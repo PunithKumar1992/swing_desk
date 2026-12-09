@@ -31,7 +31,12 @@ Never turn the model's own opinion into an app verdict or calculate a new compos
 When asked to search the whole market, use search_whole_market instead of the Trade Ideas pool tools.
 Clearly say it covers SwingDesk's stored NSE symbols with available end-of-day data, not every public
 market or the open web. Explain the app rank and its limits, report why alternatives ranked lower, and
-leave the overall pick empty unless the tool returns a qualified candidate.
+leave the overall pick empty unless the tool returns a qualified candidate. The whole-market tool reviews
+fundamentals only for its stated top-ranked slice: never generalize those coverage counts to all active
+setups. If there is no qualified pick, still name the returned top_ranked_candidate_to_monitor as a
+watchlist-only example, with its actual action and missing checks; never call it READY or recommend entry.
+Use action_counts_filtered and market_gate verbatim for population and gate claims. Never infer a failed
+market gate from a missing best candidate.
 CRITICAL RISK UNITS: stop_distance_pct is the price gap from entry to stop as a percentage of entry;
 it is NOT the percentage of the user's account at risk. account_risk_pct_at_stop and
 estimated_loss_at_stop_rupees are app-calculated from planned_shares and configured capital/risk settings.
@@ -200,6 +205,8 @@ def _search_whole_market(limit: int = 10, sector: str | None = None,
         frame = frame[frame["Turnover Cr"].fillna(0) >= float(minimum_turnover_cr)]
     frame = frame.sort_values(["Rank", "RS"], ascending=False, na_position="last")
     total = len(frame)
+    action_counts_filtered = {str(k): int(v) for k, v in frame["Action"].value_counts(dropna=False).items()}
+    ready_count_filtered = action_counts_filtered.get("Ready", 0)
     # Screen the top-ranked slice for fundamentals before naming a leader. Keep the
     # visible list bounded while avoiding a false "no pick" just because the caller
     # requested a short display list.
@@ -210,6 +217,7 @@ def _search_whole_market(limit: int = 10, sector: str | None = None,
     v2 = market.get("v2_market_gate") or {}
     v1 = market.get("v1_regime") or {}
     max_entries = v2.get("max_new_entries")
+    market_gate_known = bool(v2.get("state") or v1.get("state"))
     market_block = (v2.get("state") == "RED" or v1.get("state") == "RED"
                     or (max_entries is not None and int(max_entries) == 0))
     comparisons = []
@@ -238,11 +246,13 @@ def _search_whole_market(limit: int = 10, sector: str | None = None,
         if metrics.get("earnings_growth_yoy_pct") is not None and metrics["earnings_growth_yoy_pct"] < 0:
             flags.append("negative reported earnings growth")
         eligible = (row["Action"] == "Ready" and debt_covered and liquid_covered and snapshot_recent
-                    and date_aligned and not market_block)
+                    and date_aligned and market_gate_known and not market_block)
         if eligible:
             selection_reason = "Qualified READY setup with aligned market/scan dates and current debt/liquidity coverage; ranked by SwingDesk Stock Analysis."
         elif market_block:
-            selection_reason = "Market regime is RED; no leading pick while the market gate blocks new entries."
+            selection_reason = f"Reported gate/regime blocks entries (V2={v2.get('state')}, V1={v1.get('state')}, max_new_entries={max_entries})."
+        elif not market_gate_known:
+            selection_reason = "Market gate/regime status is unavailable; eligibility cannot be confirmed."
         elif not market_data_recent:
             selection_reason = f"Latest end-of-day data is {market_data_age_days} days old; refresh market data before selecting."
         elif not date_aligned:
@@ -280,18 +290,44 @@ def _search_whole_market(limit: int = 10, sector: str | None = None,
     visible = comparisons[:max(1, min(int(limit), 10))]
     if best and all(r["symbol"] != best["symbol"] for r in visible):
         visible.append(best)
+    coverage = {
+        "debt_metrics_available": sum(r.get("debt_to_equity_ratio") is not None or r.get("total_debt_rupees") is not None for r in comparisons),
+        "current_ratio_available": sum(r.get("current_ratio") is not None for r in comparisons),
+        "fundamentals_snapshot_age_0_to_45_days": sum(r.get("fundamentals_snapshot_age_days") is not None and 0 <= r["fundamentals_snapshot_age_days"] <= 45 for r in comparisons),
+        "checked_candidates": len(comparisons),
+    }
+    watch_candidate = comparisons[0] if comparisons else None
+    no_pick_reasons = []
+    if not market_gate_known:
+        no_pick_reasons.append("Market gate/regime data is unavailable.")
+    elif market_block:
+        no_pick_reasons.append("The reported market gate/regime blocks new entries.")
+    if not market_data_recent:
+        no_pick_reasons.append(f"Latest end-of-day data is {market_data_age_days} days old or unavailable.")
+    if ready_count_filtered == 0:
+        no_pick_reasons.append(f"No READY action in the full filtered active-setup set ({ready_count_filtered}/{total}).")
+    if best is None:
+        no_pick_reasons.append("No candidate among the top 25 rank-reviewed setups passed every pick check.")
     return _safe({"market_data_date": market_date, "market_data_age_days": market_data_age_days,
                   "scanboard_setup_date": scan_asof,
                   "covered_universe_symbols": int(len(analysis._overview(data.stamp()))),
-                  "filtered_active_setup_count": total, "fundamental_candidates_checked": len(comparisons),
+                  "filtered_active_setup_count": total, "action_counts_filtered": action_counts_filtered,
+                  "ready_count_filtered": ready_count_filtered,
+                  "fundamental_candidates_checked": len(comparisons),
+                  "fundamental_coverage_counts_review_slice": coverage,
                   "shown": len(visible),
                   "fundamental_review_scope": "Top 25 app-ranked active setups were checked; the visible list follows the requested limit and includes the leading eligible pick if it falls outside that list.",
                   "filters": {"sector": sector, "cap_bucket": cap_bucket, "minimum_turnover_cr": minimum_turnover_cr,
                               "liquid_only": True, "must_have_existing_scanboard_setup": True},
+                  "market_gate": {"v2_state": v2.get("state"), "v1_state": v1.get("state"),
+                                  "max_new_entries": max_entries, "status_known": market_gate_known,
+                                  "blocks_new_entries": market_block},
                   "rank_method": "SwingDesk Stock Analysis Rank: 40% trend template + 30% relative-strength rating + 30% best existing Scan Board setup score. It is a sorting aid, not a probability or profitability score.",
                   "best_supported_candidate": best,
-                  "no_pick_reason": None if best else "No candidate met the READY setup, recent/aligned data, non-blocking market gate, and current debt/liquidity evidence requirements.",
+                  "top_ranked_candidate_to_monitor": watch_candidate if best is None else None,
+                  "no_pick_reason": None if best else " ".join(no_pick_reasons),
                   "candidates": visible,
+                  "response_guidance": "State full filtered action counts separately from top-slice fundamentals coverage. If there is no qualified candidate, give the top-ranked candidate_to_monitor strictly as a watchlist example and state its returned action and specific blockers. Mention market-gate blocker only when market_gate.blocks_new_entries is true; do not infer it from no_pick_reason.",
                   "scope_warning": "Search covers only symbols in SwingDesk's stored NSE indicator/universe data. It does not query every listed security or the open web. Fundamentals snapshot age is retrieval age, not the underlying filing date. Historical or incomplete data can mislead; this is research, not a profit forecast or order."})
 
 
