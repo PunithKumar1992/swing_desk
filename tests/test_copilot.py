@@ -448,13 +448,18 @@ def test_provider_errors_are_typed(response, kind):
 
 def test_rate_limit_retries_then_succeeds(monkeypatch):
     monkeypatch.setattr(agent.time, "sleep", lambda s: None)
-    post = Script(Resp(429, {"error": {}}, headers={"Retry-After": "1"}), text_msg("hello"))
-    assert agent.ask(S, [], "q", tools.Context(), post=post).answer == "hello"
+    waited = []
+    monkeypatch.setattr(agent.time, "sleep", waited.append)
+    groq = ("Rate limit reached for model openai/gpt-oss-20b on tokens per minute (TPM): Limit 8000, Used 5225, "
+            "Requested 4488. Please try again in 12.8475s.")
+    post = Script(Resp(429, {"error": {"message": groq}}, text=groq), text_msg("hello"))
+    res = agent.ask(S, [], "q", tools.Context(), post=post)
+    assert res.answer == "hello" and waited == [pytest.approx(13.3475)] and res.usage["rate_limit_wait_s"] == 13.3
 
 
 def test_rate_limit_gives_up(monkeypatch):
     monkeypatch.setattr(agent.time, "sleep", lambda s: None)
-    post = Script(*[Resp(429, {"error": {}}) for _ in range(3)])
+    post = Script(*[Resp(429, {"error": {}}) for _ in range(agent.RATE_LIMIT_TRIES)])
     with pytest.raises(agent.CopilotError) as e:
         agent.ask(S, [], "q", tools.Context(), post=post)
     assert e.value.kind == "rate_limit"
@@ -495,3 +500,18 @@ def test_leaked_channel_tag_in_tool_name_is_stripped(fake):
     post = Script(tool_msg(("get_market_regime<|channel|>commentary", {})), text_msg("GREEN"))
     res = agent.ask(S, [], "q", tools.Context(), post=post)
     assert res.trace[0]["tool"] == "get_market_regime" and res.trace[0]["ok"]
+
+
+def test_daily_rate_limit_fails_fast(monkeypatch):
+    monkeypatch.setattr(agent.time, "sleep", lambda s: pytest.fail("should not wait for a daily limit"))
+    text = "Rate limit reached on tokens per day (TPD). Please try again in 7m12s."
+    with pytest.raises(agent.CopilotError) as e:
+        agent.ask(S, [], "q", tools.Context(), post=Script(Resp(429, {"error": {"message": text}}, text=text)))
+    assert e.value.kind == "rate_limit" and "daily" in str(e.value)
+
+
+def test_request_stays_small_for_free_tier_limits():
+    """System prompt + tool list are sent with every request; keep them well under an 8k tokens/minute budget."""
+    prefix = len(agent.SYSTEM_PROMPT) + len(json.dumps(tools.SCHEMAS))
+    assert prefix / 3.5 < 1800 and tools.MAX_RESULT_CHARS <= 3000
+    assert agent._body(S, [], tools.SCHEMAS, "auto")["max_completion_tokens"] <= 1000

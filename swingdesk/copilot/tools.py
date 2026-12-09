@@ -17,7 +17,7 @@ from swingdesk.engines import paper, risk
 
 from . import guards
 
-MAX_RESULT_CHARS = 6000   # one tool result, as sent to the model
+MAX_RESULT_CHARS = 3000   # one tool result, as sent to the model (free tiers allow ~8k tokens/minute)
 POOLS = ("pullback", "breakout")
 
 
@@ -181,7 +181,11 @@ def get_market_regime(ctx: Context) -> dict:
     }
 
 
-def get_trade_candidates(ctx: Context, pool: str = "all", limit: int = 8, only_ready: bool = False) -> dict:
+# fields the model does not need: the page attaches the app's own plan numbers to every pick
+_HIDDEN = ("name", "rank_score", "ready", "max_buy", "t1", "t2", "close", "to_entry_pct", "risk_amount")
+
+
+def get_trade_candidates(ctx: Context, pool: str = "all", limit: int = 6, only_ready: bool = False) -> dict:
     ctx.ensure_candidates()
     rows = list(ctx.candidates.values())
     if pool in POOLS:
@@ -191,10 +195,10 @@ def get_trade_candidates(ctx: Context, pool: str = "all", limit: int = 8, only_r
     rows.sort(key=lambda r: -r["rank_score"])
     ymin = ctx.yellow()
     out = []
-    for r in rows[: max(1, min(int(limit or 8), 15))]:
+    for r in rows[: max(1, min(int(limit or 6), 10))]:
         cap = guards.ceiling(r, ctx.state, ctx.histories.get(r["screen_id"]), ctx.heat, *ymin)
-        out.append({**{k: v for k, v in r.items() if k not in ("name", "rank_score", "ready")},
-                    "rules_allow_at_most": cap.verdict, "capped_by": cap.reasons[:3]})
+        out.append({**{k: v for k, v in r.items() if k not in _HIDDEN}, "rules_allow_at_most": cap.verdict,
+                    "capped_by": cap.reasons[:2]})
     pools = [pool] if pool in POOLS else list(POOLS)
     return {
         "data_date": _date(ctx.day), "regime": ctx.state, "total_candidates": len(rows), "shown": len(out),
@@ -302,10 +306,10 @@ def get_setup_edge(ctx: Context, screen_id: str | None = None) -> dict:
     for sid, h in ctx.histories.items():
         if screen_id and sid != str(screen_id).upper():
             continue
-        proven, why = guards.proven_edge(h)
+        proven, _ = guards.proven_edge(h)
         row = {"screen_id": sid, "setup": names.get(sid, sid), "trades": int(h.get("trades") or 0),
                "win_pct": _num(h.get("win"), 1), "expectancy_r": _num(h.get("exp"), 3), "profit_factor": _num(h.get("pf"), 2),
-               "period": h.get("range"), "proven_edge": proven, "verdict": why,
+               "proven_edge": proven,
                "experimental": sid in guards.EXPERIMENTAL, "allowed_in_orange": sid in guards.ORANGE_ALLOWED}
         if h.get("long"):
             lg = h["long"]
@@ -387,12 +391,12 @@ def get_upcoming_earnings(ctx: Context, symbol: str | None = None, days: int = 1
     else:
         df = d.q("SELECT symbol, date, purpose FROM earnings_calendar WHERE date >= ? AND date <= ? ORDER BY date LIMIT 40",
                  ctx.day, end)
-    rows = [{"symbol": r.symbol, "date": _date(r.date), "purpose": r.purpose,
+    rows = [{"symbol": r.symbol, "date": _date(r.date),
              "trading_days_away": len(pd.bdate_range(pd.Timestamp(ctx.day), pd.Timestamp(r.date))) - 1} for r in df.itertuples()]
     if not symbol:
         ctx.ensure_candidates()
         cand = set(ctx.candidates)
-        rows = sorted(rows, key=lambda r: (r["symbol"] not in cand, r["date"]))[:25]
+        rows = sorted(rows, key=lambda r: (r["symbol"] not in cand, r["date"]))[:15]
     return {"from": _date(ctx.day), "events": rows,
             "rule": "The release gate skips stocks with results within 5 trading days (event risk)."}
 
@@ -490,46 +494,31 @@ def _fn(name: str, desc: str, props: dict | None = None, required: list[str] | N
                                                             "required": required or []}}}
 
 
-SCHEMAS = [
-    _fn("get_market_regime", "Market regime (GREEN/YELLOW/ORANGE/RED), its score, size multiplier, breadth, and what the "
-        "market gate allows today. Call this first for any buy decision."),
-    _fn("get_trade_candidates", "Today's Trade Ideas: stocks that passed the screeners AND the release gate, with the app's "
-        "plan (entry, stop, targets, shares), setup edge, and rules_allow_at_most (the hard-rule ceiling).",
-        {"pool": {"type": "string", "enum": ["all", "pullback", "breakout"]},
-         "limit": {"type": "integer", "minimum": 1, "maximum": 15},
-         "only_ready": {"type": "boolean", "description": "Only triggered (READY/CONFIRMED) ideas"}}),
-    _fn("analyze_stock", "One stock: trend, returns, distance from averages and 52-week range, RS, stage, ATR, volume, "
-        "support/resistance levels, next results date, and the app plan if it is in today's Trade Ideas.",
-        {"symbol": {"type": "string", "description": "NSE symbol, e.g. TCS"}}, ["symbol"]),
-    _fn("get_sector_rotation", "Sector rotation: quadrant (Leading/Improving/Weakening/Lagging), RS, returns, breadth, interest.",
-        {"limit": {"type": "integer", "minimum": 1, "maximum": 20}}),
-    _fn("get_scan_board", "Latest Scan Board run: raw pattern hits by setup (not release-gated).",
-        {"limit": {"type": "integer", "minimum": 1, "maximum": 20}, "setup": {"type": "string"}}),
-    _fn("get_setup_edge", "Backtest edge of each Trade Ideas setup on the user's data: trades, win %, expectancy (R), "
-        "profit factor, and whether the edge is proven.", {"screen_id": {"type": "string", "description": "e.g. S14; omit for all"}}),
-    _fn("size_position", "Position size from the user's capital and risk settings, scaled by today's market multiplier.",
-        {"entry": {"type": "number"}, "stop": {"type": "number"}, "symbol": {"type": "string"}}, ["entry", "stop"]),
-    _fn("get_portfolio", "Open positions, portfolio heat (open risk to stops), sector concentration, and the watchlist."),
-    _fn("get_paper_record", "The paper-trading record: win rate, expectancy, readiness checks for real money, recent trades.",
-        {"limit": {"type": "integer", "minimum": 1, "maximum": 20}}),
-    _fn("get_upcoming_earnings", "Upcoming results dates (event risk), for one symbol or the market.",
-        {"symbol": {"type": "string"}, "days": {"type": "integer", "minimum": 1, "maximum": 60}}),
-    _fn("propose_watchlist_add", "STAGE adding a stock to the watchlist. Nothing is saved until the user clicks Confirm.",
-        {"symbol": {"type": "string"}, "reason": {"type": "string"}}, ["symbol"]),
-    _fn("propose_paper_trade", "STAGE saving today's app plan for a Trade Ideas stock as a paper trade (no real money). "
-        "Nothing is saved until the user clicks Confirm.", {"symbol": {"type": "string"}}, ["symbol"]),
-    _fn(FINAL_TOOL, "Submit the final trade decision. Use it whenever the user asks what to buy / trade / which stocks are good. "
-        "The app re-checks every pick against its hard rules and attaches its own plan numbers.",
-        {"decision": {"type": "string", "enum": list(guards.VERDICTS)},
-         "summary": {"type": "string", "description": "2-4 sentences: market context and why"},
-         "picks": {"type": "array", "maxItems": 3, "items": {"type": "object", "properties": {
-             "symbol": {"type": "string"}, "verdict": {"type": "string", "enum": list(guards.VERDICTS)},
-             "why": {"type": "string", "description": "<= 50 words, cite numbers from tool results"},
-             "risks": {"type": "string", "description": "<= 30 words"},
-             "invalidation": {"type": "string", "description": "the price/condition that cancels the idea"},
-             "evidence": {"type": "array", "items": {"type": "string"}, "description": "names of the tools whose results support this pick"}},
+_SYM = {"symbol": {"type": "string"}}
+_LIM = {"limit": {"type": "integer"}}
+SCHEMAS = [  # terse on purpose: this list is sent with every request
+    _fn("get_market_regime", "Regime, score, size multiplier, breadth, what the market gate allows. Call first for buy questions."),
+    _fn("get_trade_candidates", "Today's Trade Ideas (passed screeners + release gate) with setup edge and rules_allow_at_most.",
+        {"pool": {"type": "string", "enum": ["all", "pullback", "breakout"]}, **_LIM, "only_ready": {"type": "boolean"}}),
+    _fn("analyze_stock", "One stock: trend, returns, RS, stage, ATR, support/resistance, next results, app plan.", _SYM, ["symbol"]),
+    _fn("get_sector_rotation", "Sector quadrants, RS, returns, interest.", _LIM),
+    _fn("get_scan_board", "Latest Scan Board hits (not release-gated).", {**_LIM, "setup": {"type": "string"}}),
+    _fn("get_setup_edge", "Backtest edge per setup: trades, win %, expectancy R, proven or not.", {"screen_id": {"type": "string"}}),
+    _fn("size_position", "Shares for an entry/stop from the user's capital and risk, scaled by the market.",
+        {"entry": {"type": "number"}, "stop": {"type": "number"}, **_SYM}, ["entry", "stop"]),
+    _fn("get_portfolio", "Open positions, portfolio heat, sector counts, watchlist."),
+    _fn("get_paper_record", "Paper-trading stats and readiness for real money.", _LIM),
+    _fn("get_upcoming_earnings", "Upcoming results dates (event risk).", {**_SYM, "days": {"type": "integer"}}),
+    _fn("propose_watchlist_add", "Stage a watchlist add; the user must click Confirm.", {**_SYM, "reason": {"type": "string"}}, ["symbol"]),
+    _fn("propose_paper_trade", "Stage a paper trade of today's app plan; the user must click Confirm.", _SYM, ["symbol"]),
+    _fn(FINAL_TOOL, "Final answer to buy/trade/which-stocks questions. The app re-checks picks and attaches its own plan.",
+        {"decision": {"type": "string", "enum": list(guards.VERDICTS)}, "summary": {"type": "string"},
+         "picks": {"type": "array", "items": {"type": "object", "properties": {
+             **_SYM, "verdict": {"type": "string", "enum": list(guards.VERDICTS)}, "why": {"type": "string"},
+             "risks": {"type": "string"}, "invalidation": {"type": "string"},
+             "evidence": {"type": "array", "items": {"type": "string"}}},
              "required": ["symbol", "verdict", "why", "evidence"]}},
-         "next_step": {"type": "string", "description": "one concrete step for the user"}},
+         "next_step": {"type": "string"}},
         ["decision", "summary", "picks"]),
 ]
 
