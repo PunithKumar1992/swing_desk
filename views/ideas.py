@@ -39,7 +39,7 @@ MIN_STOP_PCT = 4.0      # never closer than this: ordinary daily noise would sto
 MAX_STOP_PCT = 12.0
 T1_R, T2_R = 1.5, 3.0   # sell half at T1 and move the stop to break-even; trail the rest
 CHASE_PCT = 1.0         # do not pay more than this above the buy price
-MIN_PROVEN_TRADES = 30  # fewer backtest trades than this is not evidence
+MIN_PROVEN_TRADES = 100  # beginner-facing TRADE verdicts need a substantial sample
 VERDICT_COLOR = {"TRADE": C["green"], "PAPER": C["yellow"], "NO TRADE": C["red"]}
 MARKET_TEXT = {
     "GREEN": ("Market is healthy", "Good time for new trades. Use your normal position size."),
@@ -98,8 +98,9 @@ def _setup_history(_stamp: float) -> dict:
                 res = backtest.run(con, backtest.BTParams(screen_id=sid, entry=entry, trail="ema21", time_stop=15, r_target=3,
                                                           max_open=10, regime_gate=True))
                 stt = res.get("stats") or {}
+                ci_lo, ci_hi = _expectancy_ci(res.get("trades"))
                 out[sid] = {"trades": stt.get("trades", 0), "win": stt.get("win_rate"), "exp": stt.get("expectancy_r"),
-                            "pf": stt.get("profit_factor"), "range": res.get("range")}
+                            "pf": stt.get("profit_factor"), "ci_lo": ci_lo, "ci_hi": ci_hi, "range": res.get("range")}
             except Exception:  # noqa: BLE001 - history is a nice-to-have
                 out[sid] = {"trades": 0}
         for sid, (_, entry) in PULLBACK_SETUPS.items():
@@ -114,13 +115,32 @@ def _setup_history(_stamp: float) -> dict:
                 recent = backtest.run(con, backtest.BTParams(start=start, **kw))
                 full = backtest.run(con, backtest.BTParams(**kw))
                 a, b = recent.get("stats") or {}, full.get("stats") or {}
+                ci_lo, ci_hi = _expectancy_ci(recent.get("trades"))
+                blo, bhi = _expectancy_ci(full.get("trades"))
                 out[sid] = {"trades": a.get("trades", 0), "win": a.get("win_rate"), "exp": a.get("expectancy_r"),
-                            "pf": a.get("profit_factor"), "range": [str(start), str(pd.Timestamp(last).date())],
+                            "pf": a.get("profit_factor"), "ci_lo": ci_lo, "ci_hi": ci_hi,
+                            "range": [str(start), str(pd.Timestamp(last).date())],
                             "long": {"trades": b.get("trades", 0), "win": b.get("win_rate"), "exp": b.get("expectancy_r"),
-                                     "pf": b.get("profit_factor"), "range": full.get("range")}}
+                                     "pf": b.get("profit_factor"), "ci_lo": blo, "ci_hi": bhi, "range": full.get("range")}}
             except Exception:  # noqa: BLE001
                 out[sid] = {"trades": 0}
     return out
+
+
+def _expectancy_ci(trades: pd.DataFrame | None) -> tuple[float | None, float | None]:
+    """Deterministic 90% bootstrap interval for net R expectancy in the backtest sample."""
+    if trades is None or trades.empty or "r_multiple" not in trades:
+        return None, None
+    values = pd.to_numeric(trades["r_multiple"], errors="coerce").dropna().to_numpy(float)
+    if len(values) < 5:
+        return None, None
+    rng = np.random.default_rng(17)
+    means = np.empty(2000, dtype=float)
+    for start in range(0, len(means), 100):
+        stop = min(start + 100, len(means))
+        means[start:stop] = rng.choice(values, size=(stop - start, len(values)), replace=True).mean(axis=1)
+    lo, hi = np.percentile(means, [5, 95])
+    return round(float(lo), 3), round(float(hi), 3)
 
 
 _SKIP_BUCKETS = ("results soon", "trap / low quality", "not Stage 2", "lagging sector", "over-extended",
@@ -136,7 +156,8 @@ def _record_block(skipped: dict[str, int], blocked: list[dict], r, setup_name: s
     blocked.append({
         "symbol": r.symbol, "setup": setup_name, "close": float(r.c),
         "rs": float(r.rs_rating) if pd.notna(r.rs_rating) else None,
-        "sector": r.sector or "–", "quadrant": r.quadrant or "–",
+        "sector": r.sector if isinstance(r.sector, str) and r.sector else "–",
+        "quadrant": r.quadrant if isinstance(r.quadrant, str) and r.quadrant else "–",
         "gate_reason": bucket, "detail": detail,
     })
 
@@ -296,9 +317,9 @@ def _build_pullback(day, capital: float, risk_pct: float, mult: float) -> tuple[
 def assess(ideas: pd.DataFrame, hist: dict, state: str) -> pd.DataFrame:
     """Add an honest, rule-based verdict to each idea. Shared by Trade Ideas and the AI debate.
 
-    TRADE      proven edge (>= 30 backtest trades, positive expectancy) and the market allows buying; full size.
+    TRADE      at least 100 trades, positive expectancy with a positive 90% bootstrap lower bound, and market allows buying.
     PAPER      no proven edge for this setup: paper-trade it, or use at most a quarter of normal size.
-    NO TRADE   market regime RED, or a proven negative edge for the setup together with weak evidence.
+    NO TRADE   market regime RED, or a 90% bootstrap upper bound below zero with at least 100 trades.
     A TRADE idea that has not triggered yet is shown as WAIT-TRIGGER by the card.
     """
     if ideas.empty:
@@ -308,15 +329,22 @@ def assess(ideas: pd.DataFrame, hist: dict, state: str) -> pd.DataFrame:
     for r in out.itertuples():
         h = hist.get(r.screen_id) or {}
         n, exp = int(h.get("trades") or 0), h.get("exp")
-        proven = n >= MIN_PROVEN_TRADES and exp is not None and exp > 0
+        ci_lo, ci_hi = h.get("ci_lo"), h.get("ci_hi")
+        proven = n >= MIN_PROVEN_TRADES and exp is not None and exp > 0 and ci_lo is not None and ci_lo > 0
         if state == "RED":
             v, t, s = "NO TRADE", "Market regime is RED: the rules do not allow new buys.", 0.0
         elif proven:
-            v, t, s = "TRADE", f"Setup has a positive edge on your data ({n} trades, {exp:+.2f}R average).", 1.0
-        elif n >= MIN_PROVEN_TRADES:
-            v, t, s = "PAPER", f"Setup lost money on your data ({n} trades, {exp:+.2f}R average): paper-trade or quarter size at most.", 0.25
+            v, t, s = "TRADE", f"Positive edge supported by {n} backtest trades (mean {exp:+.2f}R; 90% bootstrap interval {ci_lo:+.2f}R to {ci_hi:+.2f}R).", 1.0
+        elif n >= MIN_PROVEN_TRADES and ci_hi is not None and ci_hi < 0:
+            v, t, s = "NO TRADE", f"Negative edge supported by {n} backtest trades (mean {exp:+.2f}R; 90% bootstrap interval ends below zero).", 0.0
         else:
-            v, t, s = "PAPER", f"Only {n} past trades of this setup: not enough evidence. Paper-trade or quarter size at most.", 0.25
+            if n < MIN_PROVEN_TRADES:
+                why = f"Only {n} backtest trades; at least {MIN_PROVEN_TRADES} are required."
+            elif ci_lo is None or ci_hi is None or ci_lo <= 0:
+                why = f"The 90% bootstrap interval ({ci_lo if ci_lo is not None else 'n/a'} to {ci_hi if ci_hi is not None else 'n/a'}R) does not confirm positive expectancy."
+            else:
+                why = f"Expectancy is not positive ({exp if exp is not None else 0:+.2f}R)."
+            v, t, s = "PAPER", why + " Paper trade until stronger evidence is available.", 0.25
         verdict.append(v); note.append(t); size.append(s)
     out["verdict"], out["verdict_note"], out["edge_size"] = verdict, note, size
     out["qty_plan"] = out["qty"]
@@ -415,11 +443,11 @@ def _card(n: int, i: dict, hist: dict, mult: float, symbols: list[str], port: di
     else:
         status = ("WAIT", C["yellow"], f"Buy only if price rises to ₹{i['entry']:,.2f} ({i['to_entry_pct']:+.1f}% from today)")
     h0 = hist.get(i["screen_id"], {})
-    proven = h0.get("trades", 0) >= 10 and (h0.get("exp") or 0) > 0
-    if h0.get("trades", 0) >= 10 and not proven:
-        conf = ("Unproven lately", C["orange"])  # the rules fit, but this setup has lost money recently
-    else:
-        conf = ("High", C["green"]) if i["score"] >= 75 else (("Medium", C["yellow"]) if i["score"] >= 60 else ("Low", C["orange"]))
+    n_hist = int(h0.get("trades", 0) or 0)
+    ci_lo, ci_hi = h0.get("ci_lo"), h0.get("ci_hi")
+    supported = n_hist >= MIN_PROVEN_TRADES and ci_lo is not None and ci_lo > 0
+    conf = ("Edge supported", C["green"]) if supported else (
+        ("Mixed evidence", C["yellow"]) if n_hist >= MIN_PROVEN_TRADES else ("Limited evidence", C["orange"]))
     with ui.panel(f"#{n}  {i['symbol']}", "", key=f"idea_{kp}_{i['symbol']}",
                   sub=f"{i['name'] or ''} · {i['sector']} · {i['cap']}-cap{' · F&O' if i['fno'] else ''}"):
         ui.html_block(
@@ -462,9 +490,11 @@ def _card(n: int, i: dict, hist: dict, mult: float, symbols: list[str], port: di
             h = hist.get(i["screen_id"], {})
             if h.get("trades", 0) >= 10:
                 good = (h.get("exp") or 0) > 0
+                ci_text = (f", 90% bootstrap interval {h.get('ci_lo'):+.2f}R to {h.get('ci_hi'):+.2f}R"
+                           if h.get("ci_lo") is not None and h.get("ci_hi") is not None else "")
                 ui.html_block(f"<div class='{'sd-info' if good else 'sd-warn'}' style='margin-top:8px'>History of this setup on your data "
                               f"({h['range'][0]} → {h['range'][1]}): <b>{h['trades']}</b> trades, won <b>{h['win']:.0f}%</b>, average "
-                              f"<b>{h['exp']:+.2f}R</b> per trade{' — positive edge' if good else ' — no edge recently, be extra careful'}. "
+                              f"<b>{h['exp']:+.2f}R</b> per trade{ci_text}{' — positive average' if good else ' — no positive average'}. "
                               "Past results do not guarantee future ones.</div>")
                 lg = h.get("long")
                 if lg and lg.get("trades", 0) >= 10:
@@ -529,7 +559,7 @@ def render() -> None:
 1. **Buy** — for a *READY* idea, buy in the next session close to the buy price. Don't buy above the *do not pay above* price (1% over the buy price) — don't chase.
    For a *WAIT* idea, place a **buy-stop / SL-limit order** at the buy price, so you only get in if the stock proves its strength.
 2. **Immediately place the stop loss** order at the stop price. This is the most important step: it limits the loss to the amount shown.
-3. **Verdict:** *TRADE* = this setup has a proven positive edge on your data. *PAPER* = no proven edge yet: paper-trade it or risk at most a quarter of normal size.
+3. **Verdict:** *TRADE* requires at least 100 historical backtest trades and a positive 90% bootstrap interval for average R. *PAPER* means the evidence is mixed or limited; practise first. *NO TRADE* means the market gate blocks buys or the evidence supports a negative edge.
 4. **Target 1:** sell half. Then move the stop on the rest up to your buy price — the trade can no longer lose money.
 5. **Target 2:** sell the rest. If price instead closes below the 21-day average (orange line), exit the rest.
 6. If nothing happens for ~3 weeks, exit and use the money elsewhere.
@@ -551,7 +581,7 @@ def render() -> None:
         c = st.columns([1.2, 1, 1, 1.2])
         capital = c[0].number_input("Trading capital (₹)", 10000.0, 1e10, float(st.session_state.get("ideas_cap", config.get("risk.capital"))),
                                     10000.0, key="ideas_cap", help="The total money you use for swing trading")
-        risk_pct = c[1].number_input("Risk per trade (%)", 0.25, 3.0, float(config.get("risk.base_risk_pct")), 0.25, key="ideas_risk",
+        risk_pct = c[1].number_input("Risk per trade (%)", 0.25, 3.0, float(st.session_state.get("ideas_risk", 0.5)), 0.25, key="ideas_risk",
                                      help="Maximum loss per trade if the stop is hit. 1% is the usual choice; beginners can use 0.5%.")
         max_n = c[2].selectbox("Show ideas", [5, 10, 15, 20], index=1, key="ideas_n")
         only_ready = c[3].toggle("Only READY (triggered today)", value=False, key="ideas_ready")
@@ -579,6 +609,7 @@ def _render_list(kind: str, day, state: str, mult: float, col: str, capital: flo
         ideas = ideas.sort_values("rank_score", ascending=False)
         if only_ready and not pb:
             ideas = ideas[ideas["ready"]]
+    live_syms = set(ideas["symbol"]) if not ideas.empty else set()  # incl. experimental ones, before the split below
     if not pb and not ideas.empty:
         exp_mask = ideas["screen_id"].isin(EXPERIMENTAL_SETUPS)
         exp_ideas = ideas[exp_mask].head(max_n)
@@ -613,13 +644,12 @@ def _render_list(kind: str, day, state: str, mult: float, col: str, capital: flo
         ui.tile("Filtered out for safety", f"{sum(skipped.values())}", ", ".join(f"{v} {k}" for k, v in skipped.items() if v) or "none", C["grey"]),
         ui.tile("Max loss per trade", f"₹{capital * risk_pct / 100 * mult:,.0f}", f"{risk_pct:g}% of capital × {mult:g}", C["red"]),
     ], cols=4)
-    if not blocked.empty:
-        with st.expander(f"Release Gate Watch — {len(blocked)} blocked setups to monitor", expanded=False):
+    # a stock blocked under one screen but shown as an idea under another is not "blocked": leave it out of the watch list
+    show_b = blocked[~blocked["symbol"].isin(live_syms)] if not blocked.empty else blocked
+    if not show_b.empty:
+        with st.expander(f"Release Gate Watch — {len(show_b)} blocked setups to monitor", expanded=False):
             st.caption("These stocks triggered a raw scan but were held back by safety rules (over-extended, lagging sector, "
                        "not Stage 2, trap flag, results soon, or wide stop). Watch them for when they cool off or improve.")
-            show_b = blocked[~blocked["symbol"].isin(ideas["symbol"])] if not ideas.empty else blocked
-            if show_b.empty:
-                show_b = blocked
             ui.table(show_b[["symbol", "setup", "close", "rs", "sector", "quadrant", "gate_reason", "detail"]],
                      fmts={"symbol": lambda v, r: f"<b style='font-family:var(--sans)'>{ui.esc(v)}</b>",
                            "close": lambda v, r: f"₹{v:,.2f}",

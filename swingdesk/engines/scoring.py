@@ -44,7 +44,11 @@ def gate(df: pd.DataFrame, state: str, kinds: pd.Series, side: pd.Series) -> pd.
     if state == "YELLOW":
         return ~longs | ((df["rs_rating"].fillna(0) >= sc["yellow_min_rs"]) & (df["score"] >= sc["yellow_min_score"]))
     if state == "ORANGE":
-        return ~longs | kinds.isin(["pullback"]) | df["setup"].astype(str).str.contains("20EMA", regex=True)
+        # Only the proven pullback / 20EMA setups. PPIVOT (S6) is registered with kind "pullback" but had negative
+        # edge in the backtest, so it is excluded by name rather than by kind.
+        setup = df["setup"].astype(str)
+        ok = (kinds.isin(["pullback"]) | setup.str.contains("20EMA", regex=False)) & ~setup.str.contains("PPIVOT", regex=False)
+        return ~longs | ok
     return ~longs  # RED
 
 

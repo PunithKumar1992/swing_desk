@@ -94,9 +94,12 @@ def test_release_gate_blocks_risky_setups_and_allows_clean():
 
 def test_orange_gate_blocks_ppivot_allows_20ema_and_pullback():
     df = pd.DataFrame({
-        "setup": ["PPIVOT", "20EMA", "RETEST", "VCP"],
-        "rs_rating": [90, 90, 90, 90],
-        "score": [85, 85, 85, 85],
+        "setup": ["PPIVOT NEAR-SUPPORT", "20EMA BASE", "RETEST", "VCP", "PPIVOT"],
+        "rs_rating": [90] * 5,
+        "score": [85] * 5,
     })
-    vis = scoring.gate(df, "ORANGE", pd.Series(["breakout", "breakout", "pullback", "breakout"]), pd.Series(["long"] * 4))
-    assert list(vis) == [False, True, True, False]
+    # kinds as the screener registry gives them: S6 PPIVOT is kind "pullback", so the gate must exclude it by setup name
+    kinds = pd.Series(["pullback", "pullback", "pullback", "breakout", "pullback"])
+    sides = pd.Series(["long"] * 4 + ["short"])
+    vis = scoring.gate(df, "ORANGE", kinds, sides)
+    assert list(vis) == [False, True, True, False, True]  # shorts are never hidden
