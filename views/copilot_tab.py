@@ -78,7 +78,8 @@ def _render_trace(turn: dict) -> None:
             st.caption("No tools were called for this answer.")
         if u:
             st.caption(f"{u.get('model_calls', 0)} model calls · {u.get('prompt_tokens', 0):,} prompt tokens "
-                       f"({u.get('cached_tokens', 0):,} served from the provider's cache) · {u.get('completion_tokens', 0):,} output tokens")
+                       f"({u.get('cached_tokens', 0):,} served from the provider's cache) · {u.get('completion_tokens', 0):,} output tokens"
+                       + (f" · waited {u['rate_limit_wait_s']:g}s for the provider's rate limit" if u.get("rate_limit_wait_s") else ""))
 
 
 def _render_pending(ctx: tools.Context) -> None:
@@ -164,7 +165,7 @@ def render(settings: dict) -> None:
         history += [{"role": "user", "content": t["q"]},
                     {"role": "assistant", "content": agent.history_text(t.get("verdict"), t.get("answer", ""))}]
     turn = {"q": question[:2000]}
-    with st.spinner("The Copilot is checking the app's data…"):
+    with st.spinner("The Copilot is checking the app's data… (on a free API tier it may pause for the rate limit)"):
         try:
             res = agent.ask(s, history, turn["q"], ctx)
             turn.update(answer=res.answer, verdict=res.verdict, trace=res.trace, usage=res.usage, stopped=res.stopped)

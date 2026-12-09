@@ -97,11 +97,16 @@ def _bad_tool_call(resp) -> bool:
     return "tool_use_failed" in text or "tool call validation failed" in text
 
 
-def _post(s: Settings, body: dict, post=requests.post) -> dict:
+RATE_LIMIT_TRIES = 5        # free tiers allow ~8k tokens/minute; a multi-round question can need a pause
+RATE_LIMIT_MAX_WAIT = 30    # seconds per pause
+
+
+def _post(s: Settings, body: dict, post=requests.post, waits: list | None = None) -> dict:
     """One chat-completions call with retries for rate limits and server errors."""
     url = s.endpoint.strip().rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {s.api_key.strip()}", "Content-Type": "application/json"}
-    for attempt in range(3):
+    tries = max(3, RATE_LIMIT_TRIES)
+    for attempt in range(tries):
         try:
             resp = post(url, headers=headers, json=body, timeout=s.timeout)
         except requests.Timeout as exc:
@@ -117,11 +122,17 @@ def _post(s: Settings, body: dict, post=requests.post) -> dict:
                 raise CopilotError("The provider returned a response that is not JSON.", "provider") from exc
         if code in (401, 403):
             raise CopilotError(f"The provider rejected the API key (HTTP {code}). Check AI_API_KEY.", "auth")
-        if code == 429 and attempt < 2:
+        if code == 429 and attempt < tries - 1:
             wait = resp.headers.get("Retry-After")
             m = re.search(r"try again in\s*([0-9.]+)\s*(ms|s)", resp.text or "", re.IGNORECASE)
-            sec = float(wait) if wait else ((float(m.group(1)) / (1000 if m.group(2).lower() == "ms" else 1)) if m else 2.0)
-            time.sleep(min(max(sec, 0.5), 10))
+            sec = (float(m.group(1)) / (1000 if m.group(2).lower() == "ms" else 1)) if m else float(wait) if wait else 2.0
+            if "per day" in (resp.text or "").lower() or sec > RATE_LIMIT_MAX_WAIT:
+                raise CopilotError("The provider's daily or long rate limit was reached. Try again later, or use a paid tier.",
+                                   "rate_limit")
+            sec = min(max(sec + 0.5, 1.0), RATE_LIMIT_MAX_WAIT)
+            if waits is not None:
+                waits.append(sec)
+            time.sleep(sec)
             continue
         if code >= 500 and attempt < 1:
             time.sleep(1.5)
@@ -140,7 +151,7 @@ def _post(s: Settings, body: dict, post=requests.post) -> dict:
 
 
 def _body(s: Settings, messages: list, tool_schemas: list | None, tool_choice) -> dict:
-    body = {"model": s.model.strip(), "messages": messages, "temperature": 0.2, "max_completion_tokens": 1800}
+    body = {"model": s.model.strip(), "messages": messages, "temperature": 0.2, "max_completion_tokens": 1000}
     if tool_schemas:
         body["tools"] = tool_schemas
         body["tool_choice"] = tool_choice
@@ -191,7 +202,8 @@ def ask(s: Settings, history: list[dict], question: str, ctx: tools.Context, pos
     messages += [{"role": m["role"], "content": m["content"]} for m in history[-HISTORY_TURNS:] if m.get("content")]
     messages.append({"role": "user", "content": question})
     res = Result(answer="")
-    usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "model_calls": 0}
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "model_calls": 0, "rate_limit_wait_s": 0.0}
+    waits: list = []
     start, n_tools = clock(), 0
     final_schema = [t for t in tools.SCHEMAS if t["function"]["name"] == tools.FINAL_TOOL]
     for rnd in range(1, s.max_rounds + 1):
@@ -204,7 +216,8 @@ def ask(s: Settings, history: list[dict], question: str, ctx: tools.Context, pos
             body = _body(s, messages, final_schema, "auto")
         else:
             body = _body(s, messages, tools.SCHEMAS, "auto")
-        data = _post(s, body, post)
+        data = _post(s, body, post, waits)
+        usage["rate_limit_wait_s"] = round(sum(waits), 1)
         usage["model_calls"] += 1
         u = data.get("usage") or {}
         usage["prompt_tokens"] += int(u.get("prompt_tokens") or 0)
