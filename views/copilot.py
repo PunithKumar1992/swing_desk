@@ -13,7 +13,7 @@ import streamlit as st
 
 from swingdesk.core import config
 from ui import data
-from views import ai_research, ideas
+from views import ai_research, analysis, ideas
 
 
 MAX_TOOL_ROUNDS = 4
@@ -28,6 +28,10 @@ compare_swing_candidates before choosing. Report a single best-supported candida
 returns one. Otherwise clearly say that no candidate currently qualifies; do not force a pick. Explain
 why the selected candidate ranks ahead and why the alternatives were not selected, using returned fields.
 Never turn the model's own opinion into an app verdict or calculate a new composite score.
+When asked to search the whole market, use search_whole_market instead of the Trade Ideas pool tools.
+Clearly say it covers SwingDesk's stored NSE symbols with available end-of-day data, not every public
+market or the open web. Explain the app rank and its limits, report why alternatives ranked lower, and
+leave the overall pick empty unless the tool returns a qualified candidate.
 CRITICAL RISK UNITS: stop_distance_pct is the price gap from entry to stop as a percentage of entry;
 it is NOT the percentage of the user's account at risk. account_risk_pct_at_stop and
 estimated_loss_at_stop_rupees are app-calculated from planned_shares and configured capital/risk settings.
@@ -67,6 +71,13 @@ TOOLS = [
          "cap_bucket": {"type": "string", "enum": ["large", "mid", "small", "micro"]},
          "limit": {"type": "integer", "minimum": 1, "maximum": 10}},
          "required": ["pool"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "search_whole_market", "description": "Search SwingDesk's full stored NSE coverage using its stock-analysis ranking, then return technical and fundamental/debt evidence for the leading active setups. This is not the current Trade Ideas shortlist and does not search the open web.",
+     "parameters": {"type": "object", "properties": {
+         "sector": {"type": "string"},
+         "cap_bucket": {"type": "string", "enum": ["large", "mid", "small", "micro"]},
+         "minimum_turnover_cr": {"type": "number", "minimum": 0},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 10}},
+         "additionalProperties": False}}},
     {"type": "function", "function": {"name": "get_technical_analysis", "description": "Read end-of-day trend, momentum, relative strength, volatility, and sector evidence for one stock.",
      "parameters": {"type": "object", "properties": {
          "symbol": {"type": "string", "description": "NSE trading symbol."}},
@@ -167,6 +178,123 @@ def _search_candidates(pool: str, limit: int = 10, sector: str | None = None,
     return packet
 
 
+def _search_whole_market(limit: int = 10, sector: str | None = None,
+                         cap_bucket: str | None = None, minimum_turnover_cr: float = 0) -> dict:
+    """Rank the whole locally covered NSE universe, then add evidence for the leading active setups."""
+    frame = analysis._overview(data.stamp()).copy()
+    if frame.empty:
+        return {"status": "unavailable", "reason": "No stock-analysis universe is loaded. Run a market data update and Scan Board scan."}
+    dates = data.q("SELECT max(date) AS data_date FROM indicators")
+    market_date = pd.to_datetime(dates.iloc[0]["data_date"]).date() if not dates.empty and pd.notna(dates.iloc[0]["data_date"]) else None
+    market_data_age_days = (date.today() - market_date).days if market_date else None
+    market_data_recent = market_data_age_days is not None and 0 <= market_data_age_days <= 7
+    frame["Turnover Cr"] = pd.to_numeric(frame["Turnover Cr"], errors="coerce")
+    frame["Rank"] = pd.to_numeric(frame["Rank"], errors="coerce")
+    frame["Setups"] = pd.to_numeric(frame["Setups"], errors="coerce").fillna(0)
+    frame = frame[frame["liquid"].fillna(False) & (frame["Setups"] > 0) & frame["Action"].isin(["Ready", "Setting up", "Watch"])]
+    if sector:
+        frame = frame[frame["Sector"].fillna("").str.casefold() == sector.strip().casefold()]
+    if cap_bucket:
+        frame = frame[frame["Cap"].fillna("").str.casefold() == cap_bucket.casefold()]
+    if minimum_turnover_cr:
+        frame = frame[frame["Turnover Cr"].fillna(0) >= float(minimum_turnover_cr)]
+    frame = frame.sort_values(["Rank", "RS"], ascending=False, na_position="last")
+    total = len(frame)
+    # Screen the top-ranked slice for fundamentals before naming a leader. Keep the
+    # visible list bounded while avoiding a false "no pick" just because the caller
+    # requested a short display list.
+    selected = frame.head(25)
+    runs = analysis.runner.runs(1)
+    scan_asof = pd.to_datetime(runs.iloc[0]["asof"]).date() if not runs.empty and pd.notna(runs.iloc[0].get("asof")) else None
+    market = _market_status()
+    v2 = market.get("v2_market_gate") or {}
+    v1 = market.get("v1_regime") or {}
+    max_entries = v2.get("max_new_entries")
+    market_block = (v2.get("state") == "RED" or v1.get("state") == "RED"
+                    or (max_entries is not None and int(max_entries) == 0))
+    comparisons = []
+    for _, row in selected.iterrows():
+        symbol = str(row["Symbol"]).upper()
+        tech = _stock_evidence(symbol)
+        fund = _fundamental_analysis(symbol)
+        metrics = fund.get("metrics") or {}
+        debt_covered = metrics.get("debt_to_equity_ratio") is not None or metrics.get("total_debt_rupees") is not None
+        liquid_covered = metrics.get("current_ratio") is not None
+        snapshot_recent = fund.get("age_days") is not None and 0 <= fund["age_days"] <= 45
+        date_aligned = market_date is not None and scan_asof == market_date and market_data_recent
+        flags = []
+        if not debt_covered:
+            flags.append("debt metrics unavailable")
+        if not liquid_covered:
+            flags.append("current ratio unavailable")
+        if not snapshot_recent:
+            flags.append("fundamentals snapshot missing or older than 45 days")
+        if metrics.get("current_ratio") is not None and metrics["current_ratio"] < 1:
+            flags.append("current ratio below 1.0; review short-term liquidity")
+        if metrics.get("free_cash_flow_rupees") is not None and metrics["free_cash_flow_rupees"] < 0:
+            flags.append("negative reported free cash flow")
+        if metrics.get("revenue_growth_yoy_pct") is not None and metrics["revenue_growth_yoy_pct"] < 0:
+            flags.append("negative reported revenue growth")
+        if metrics.get("earnings_growth_yoy_pct") is not None and metrics["earnings_growth_yoy_pct"] < 0:
+            flags.append("negative reported earnings growth")
+        eligible = (row["Action"] == "Ready" and debt_covered and liquid_covered and snapshot_recent
+                    and date_aligned and not market_block)
+        if eligible:
+            selection_reason = "Qualified READY setup with aligned market/scan dates and current debt/liquidity coverage; ranked by SwingDesk Stock Analysis."
+        elif market_block:
+            selection_reason = "Market regime is RED; no leading pick while the market gate blocks new entries."
+        elif not market_data_recent:
+            selection_reason = f"Latest end-of-day data is {market_data_age_days} days old; refresh market data before selecting."
+        elif not date_aligned:
+            selection_reason = f"Latest market data ({market_date}) and Scan Board setup data ({scan_asof}) are not aligned."
+        elif row["Action"] != "Ready":
+            selection_reason = f"Scan Board action is {row['Action']}, not Ready."
+        elif not debt_covered or not liquid_covered or not snapshot_recent:
+            selection_reason = "Required recent debt/liquidity evidence is missing or stale."
+        else:
+            selection_reason = "Not eligible under the whole-market selection checks."
+        comparisons.append({
+            "symbol": symbol, "company": row.get("Company"), "app_rank": row.get("Rank"),
+            "action": row.get("Action"), "setup": row.get("Best setup"), "setup_count": row.get("Setups"),
+            "trend_template_0_to_8": row.get("TT"), "relative_strength_rating": row.get("RS"),
+            "close": row.get("Close"), "change_1m_pct": row.get("1M %"), "change_3m_pct": row.get("3M %"),
+            "atr_pct": row.get("ATR %"), "turnover_cr": row.get("Turnover Cr"),
+            "sector": row.get("Sector"), "cap_bucket": row.get("Cap"),
+            "technical_evidence": {k: tech.get(k) for k in ("data_date", "ema21", "sma50", "sma200", "above_ema21", "above_sma50", "above_sma200", "relative_volume", "sector_rotation")},
+            "fundamentals_snapshot_date": fund.get("asof_date"), "fundamentals_snapshot_age_days": fund.get("age_days"),
+            "fundamentals_source": fund.get("source"), "debt_to_equity_ratio": metrics.get("debt_to_equity_ratio"),
+            "total_debt_rupees": metrics.get("total_debt_rupees"), "total_cash_rupees": metrics.get("total_cash_rupees"),
+            "current_ratio": metrics.get("current_ratio"), "quick_ratio": metrics.get("quick_ratio"),
+            "trailing_pe": metrics.get("trailing_pe"), "return_on_equity_pct": metrics.get("return_on_equity_pct"),
+            "profit_margin_pct": metrics.get("profit_margin_pct"), "revenue_growth_yoy_pct": metrics.get("revenue_growth_yoy_pct"),
+            "earnings_growth_yoy_pct": metrics.get("earnings_growth_yoy_pct"), "free_cash_flow_rupees": metrics.get("free_cash_flow_rupees"),
+            "review_flags": flags, "eligible_for_leading_pick": bool(eligible),
+            "not_selected_because": selection_reason,
+        })
+    eligible_rows = [r for r in comparisons if r["eligible_for_leading_pick"]]
+    best = eligible_rows[0] if eligible_rows else None
+    if best:
+        for item in comparisons:
+            if item["symbol"] != best["symbol"] and item["eligible_for_leading_pick"]:
+                item["not_selected_because"] = f"Lower SwingDesk Stock Analysis rank ({item['app_rank']}) than {best['symbol']} ({best['app_rank']}); this is not a future-return comparison."
+    visible = comparisons[:max(1, min(int(limit), 10))]
+    if best and all(r["symbol"] != best["symbol"] for r in visible):
+        visible.append(best)
+    return _safe({"market_data_date": market_date, "market_data_age_days": market_data_age_days,
+                  "scanboard_setup_date": scan_asof,
+                  "covered_universe_symbols": int(len(analysis._overview(data.stamp()))),
+                  "filtered_active_setup_count": total, "fundamental_candidates_checked": len(comparisons),
+                  "shown": len(visible),
+                  "fundamental_review_scope": "Top 25 app-ranked active setups were checked; the visible list follows the requested limit and includes the leading eligible pick if it falls outside that list.",
+                  "filters": {"sector": sector, "cap_bucket": cap_bucket, "minimum_turnover_cr": minimum_turnover_cr,
+                              "liquid_only": True, "must_have_existing_scanboard_setup": True},
+                  "rank_method": "SwingDesk Stock Analysis Rank: 40% trend template + 30% relative-strength rating + 30% best existing Scan Board setup score. It is a sorting aid, not a probability or profitability score.",
+                  "best_supported_candidate": best,
+                  "no_pick_reason": None if best else "No candidate met the READY setup, recent/aligned data, non-blocking market gate, and current debt/liquidity evidence requirements.",
+                  "candidates": visible,
+                  "scope_warning": "Search covers only symbols in SwingDesk's stored NSE indicator/universe data. It does not query every listed security or the open web. Fundamentals snapshot age is retrieval age, not the underlying filing date. Historical or incomplete data can mislead; this is research, not a profit forecast or order."})
+
+
 def _stock_evidence(symbol: str) -> dict:
     symbol = symbol.strip().upper()
     if not re.fullmatch(r"[A-Z0-9&.-]{1,20}", symbol):
@@ -265,7 +393,7 @@ def _compare_candidates(symbols: list[str], pool: str) -> dict:
         metrics = fund.get("metrics") or {}
         debt_coverage = metrics.get("debt_to_equity_ratio") is not None or metrics.get("total_debt_rupees") is not None
         liquidity_coverage = metrics.get("current_ratio") is not None
-        fresh = fund.get("age_days") is not None and fund["age_days"] <= 45
+        fresh = fund.get("age_days") is not None and 0 <= fund["age_days"] <= 45
         trade_ready = idea.get("verdict") == "TRADE" and idea.get("status") == "READY" and not gate_block
         fundamentals_complete = debt_coverage and liquidity_coverage and fresh
         flags = []
@@ -373,6 +501,13 @@ def _execute_tool(name: str, args: dict) -> dict:
         if pool not in ("breakout", "pullback") or (cap is not None and cap not in ("large", "mid", "small", "micro")):
             return {"error": "Invalid candidate search filter."}
         return _search_candidates(pool, args.get("limit", 10), args.get("sector"), cap)
+    if name == "search_whole_market":
+        cap = args.get("cap_bucket")
+        turnover = args.get("minimum_turnover_cr", 0)
+        if (cap is not None and cap not in ("large", "mid", "small", "micro")
+                or not isinstance(turnover, (int, float)) or isinstance(turnover, bool) or turnover < 0):
+            return {"error": "Invalid whole-market search filters."}
+        return _search_whole_market(args.get("limit", 10), args.get("sector"), cap, turnover)
     if name == "compare_swing_candidates":
         symbols, pool = args.get("symbols"), args.get("pool")
         if not isinstance(symbols, list) or pool not in ("breakout", "pullback"):
