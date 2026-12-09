@@ -8,7 +8,7 @@ st.set_page_config(page_title="SwingDesk", page_icon=":material/candlestick_char
 
 from swingdesk.core import cloud_sync, db, user_sync  # noqa: E402
 from ui import shell, theme  # noqa: E402
-from views import analysis, briefing, dashboard, data_page, entry, focus, gym, ideas, lab, plan, pulse, radar, scanboard, screens, sectors, stock, ai_research  # noqa: E402
+from views import analysis, briefing, copilot, dashboard, data_page, entry, focus, gym, ideas, lab, plan, pulse, radar, scanboard, screens, sectors, stock, ai_research  # noqa: E402
 
 theme.inject()
 cloud_sync.check_password()
@@ -47,6 +47,7 @@ PAGES = {
     "scanboard": st.Page(scanboard.render, title="Scan Board", icon=":material/dashboard:", url_path="scanboard"),
     "analysis": st.Page(analysis.render, title="Stock Analysis", icon=":material/query_stats:", url_path="analysis"),
     "ai_research": st.Page(ai_research.render, title="AI Research", icon=":material/psychology:", url_path="ai-research"),
+    "copilot": st.Page(copilot.render, title="AI Copilot", icon=":material/assistant:", url_path="copilot"),
 }
 simple = shell.simple_mode()
 menu_box = st.sidebar.container() if simple else None  # filled after st.navigation so page links resolve
@@ -54,7 +55,7 @@ shell.sidebar()
 nav = st.navigation({
     "Start here": [PAGES["ideas"], PAGES["briefing"]],
     "Market": [PAGES["dashboard"], PAGES["pulse"], PAGES["sectors"], PAGES["radar"]],
-    "Research": [PAGES["scanboard"], PAGES["analysis"], PAGES["ai_research"]],
+    "Research": [PAGES["scanboard"], PAGES["analysis"], PAGES["ai_research"], PAGES["copilot"]],
     "Trade": [PAGES["focus"], PAGES["entry"], PAGES["screens"], PAGES["stock"], PAGES["plan"]],
     "Review": [PAGES["lab"], PAGES["gym"], PAGES["data"]],
 }, position="hidden" if simple else "sidebar")
