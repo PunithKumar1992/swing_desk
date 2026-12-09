@@ -172,7 +172,11 @@ def _execute_tool(name: str, args: dict) -> dict:
 def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -> tuple[str, list[str]]:
     """Run a bounded function-calling loop; every exposed tool is read-only."""
     url = endpoint.strip().rstrip("/") + "/chat/completions"
-    recent = messages[-MAX_HISTORY_MESSAGES:]
+    # Streamlit stores display metadata (for example, tool names) alongside assistant
+    # messages. The provider accepts only the standard chat message fields.
+    recent = [{"role": item.get("role"), "content": item.get("content", "")}
+              for item in messages[-MAX_HISTORY_MESSAGES:]
+              if item.get("role") in ("user", "assistant") and isinstance(item.get("content", ""), str)]
     if recent and recent[0].get("role") == "assistant":
         recent = recent[1:]  # keep each retained conversation anchored by a user turn
     thread = [{"role": "system", "content": SYSTEM_PROMPT}, *recent]
@@ -186,11 +190,25 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
             body.update({"reasoning_effort": "low", "include_reasoning": False})
         return body
 
-    for _ in range(MAX_TOOL_ROUNDS):
+    def post_completion(body: dict):
         response = requests.post(url, headers={"Authorization": f"Bearer {api_key.strip()}",
                                                "Content-Type": "application/json"},
-                                 json=request_body(1800, "auto"), timeout=90)
-        response.raise_for_status()
+                                 json=body, timeout=90)
+        if response.ok:
+            return response
+        try:
+            error_body = response.json().get("error", {})
+            detail = error_body.get("message") if isinstance(error_body, dict) else str(error_body)
+        except (ValueError, AttributeError):
+            detail = response.text
+        detail = str(detail or response.reason)
+        if api_key.strip():
+            detail = detail.replace(api_key.strip(), "[redacted]")
+        detail = detail[:700]
+        raise ValueError(f"AI provider rejected the request (HTTP {response.status_code}): {detail}")
+
+    for _ in range(MAX_TOOL_ROUNDS):
+        response = post_completion(request_body(1800, "auto"))
         choices = response.json().get("choices") or []
         if not choices:
             raise ValueError("The model returned no response.")
@@ -223,10 +241,7 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
         if len(called) >= MAX_TOOL_CALLS:
             break
     # If the tool budget is exhausted, ask for a grounded summary without giving another tool round.
-    response = requests.post(url, headers={"Authorization": f"Bearer {api_key.strip()}",
-                                           "Content-Type": "application/json"},
-                             json=request_body(1200, "none"), timeout=90)
-    response.raise_for_status()
+    response = post_completion(request_body(1200, "none"))
     choices = response.json().get("choices") or []
     content = choices[0].get("message", {}).get("content") if choices else None
     if not isinstance(content, str) or not content.strip():
