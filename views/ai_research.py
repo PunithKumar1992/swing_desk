@@ -203,12 +203,19 @@ def _candidate_evidence(day, regime, kind: str = "breakout") -> tuple[pd.DataFra
         if pd.notna(row.get("next_results")):
             days_to_results = len(pd.bdate_range(pd.Timestamp(day), pd.Timestamp(row["next_results"]))) - 1
         rvol, ext = row.get("rvol"), row.get("ext_atr")
+        planned_shares = int(row["qty"])
+        loss_at_stop = round(max(0, planned_shares * (float(row["entry"]) - float(row["stop"]))), 0)
+        configured_capital = float(config.get("risk.capital"))
         records.append({
             "symbol": row["symbol"], "setup": row["setup_name"],
             "status": "READY" if row["ready"] else "WAIT", "verdict": row["verdict"],
             "score": round(row["score"], 1), "sector": row["sector"], "rotation": row["quadrant"], "RS": row["rs"],
             "close": row["close"], "entry": row["entry"], "stop": row["stop"], "max_buy": row["max_buy"],
-            "T1": row["t1"], "T2": row["t2"], "risk_pct": round(row["risk_pct"], 1),
+            "T1": row["t1"], "T2": row["t2"], "stop_distance_pct": round(row["risk_pct"], 1),
+            "planned_shares": planned_shares,
+            "estimated_loss_at_stop_rupees": loss_at_stop,
+            "account_risk_pct_at_stop": round(loss_at_stop / configured_capital * 100, 3) if configured_capital > 0 else None,
+            "configured_capital_rupees": configured_capital,
             "to_entry_pct": round(row["to_entry_pct"], 1),
             "rvol": round(rvol, 1) if rvol is not None and pd.notna(rvol) else None,
             "ext_atr": round(ext, 1) if ext is not None and pd.notna(ext) else None,
@@ -230,14 +237,17 @@ def _num(v, nd: int = 0):
 
 
 _SCHEMA = ["symbol", "setup", "status", "verdict", "score", "RS", "sector", "rotation", "entry", "stop",
-           "risk_pct", "to_entry_pct", "rvol", "ext_atr(ATRs above 21d avg)", "days_to_results", "setup_trades",
+           "stop_distance_pct", "estimated_loss_at_stop_rupees", "account_risk_pct_at_stop", "planned_shares", "to_entry_pct", "rvol",
+           "ext_atr(ATRs above 21d avg)", "days_to_results", "setup_trades",
            "setup_exp_R", "days_since_breakout", "close_vs_breakout_level_pct", "candle"]
 
 
 def _row(r: dict) -> list:
     h = r["setup_history"]
     return [r["symbol"], r["setup"], r["status"], r["verdict"], r["score"], r["RS"], r["sector"], r["rotation"],
-            r["entry"], r["stop"], r["risk_pct"], r["to_entry_pct"], r["rvol"], r["ext_atr"], r["days_to_results"],
+            r["entry"], r["stop"], r["stop_distance_pct"], r["estimated_loss_at_stop_rupees"],
+            r["account_risk_pct_at_stop"], r["planned_shares"],
+            r["to_entry_pct"], r["rvol"], r["ext_atr"], r["days_to_results"],
             h.get("trades"), h.get("expectancy_R"), r["days_since_breakout"], r["dist_from_zone_pct"], r["candle"]]
 
 
@@ -310,14 +320,15 @@ def _multi_review(endpoint: str, model: str, api_key: str, day, regime,
         "candidates, citing only supplied facts. " + rules + "Never say success is certain, never invent catalysts "
         "or levels, never treat setup history as stock-specific odds.",
         "Pick at most three symbols, preferring verdict TRADE, then READY status. For each: (a) the two strongest "
-        "supplied facts (use numbers: RS, rvol, risk_pct, sector rotation, setup expectancy), (b) the exact condition "
+        "supplied facts (use numbers: RS, rvol, stop_distance_pct, account_risk_pct_at_stop, sector rotation, setup expectancy), (b) the exact condition "
         "that invalidates it. If every candidate is PAPER or NO TRADE, say so first and argue only for the least-bad. "
         "Compact bullets, no table, maximum 150 words.\nDATA:\n" + base, max_tokens=500)
     bear = _agent_call(endpoint, model, api_key,
         "You are the Bear advocate. Attack each Bull pick with evidence, not mood. " + rules + "Use only supplied "
         "data; call unavailable evidence unknown.",
         "For EACH Bull pick run this checklist and report only failures with the number: setup edge (verdict / trades "
-        "/ expectancy), stop width (risk_pct), stretch (ext_atr), event risk (days_to_results), WAIT vs READY, "
+        "/ expectancy), stop distance (stop_distance_pct; % of entry price, NOT % of account), estimated loss "
+        "(estimated_loss_at_stop_rupees; app-calculated using planned_shares), stretch (ext_atr), event risk (days_to_results), WAIT vs READY, "
         "regime/sector rotation, low rvol. Then name one better-supported alternative from the full list or say none, "
         "and state what would change your mind. Compact bullets, maximum 150 words.\n"
         "FULL CANDIDATE DATA:\n" + base + "\nBULL OPENING:\n" + bull, max_tokens=500)
@@ -327,10 +338,11 @@ def _multi_review(endpoint: str, model: str, api_key: str, day, regime,
         "For each pick say KEEP, DOWNGRADE or WITHDRAW with one reason that answers the Bear's strongest point. If "
         "none survives, say so. Short bullets, maximum 90 words.\nDEBATE:\n" +
         json.dumps({"bull_opening": bull, "bear_rebuttal": bear}, ensure_ascii=False), max_tokens=300)
-    compact = [[r["symbol"], r["setup"], r["status"], r["verdict"], r["RS"], r["risk_pct"], r["ext_atr"],
+    compact = [[r["symbol"], r["setup"], r["status"], r["verdict"], r["RS"], r["stop_distance_pct"],
+                r["estimated_loss_at_stop_rupees"], r["account_risk_pct_at_stop"], r["planned_shares"], r["ext_atr"],
                 r["days_to_results"]] for r in records]
     debate = {"date": market["date"], "regime": market["regime"],
-              "candidates_[symbol,setup,status,verdict,RS,risk_pct,ext_atr,days_to_results]": compact,
+              "candidates_[symbol,setup,status,verdict,RS,stop_distance_pct,loss_at_stop_rupees,account_risk_pct_at_stop,planned_shares,ext_atr,days_to_results]": compact,
               "bull_opening": bull, "bear_rebuttal": bear, "bull_final": bull_reply}
     judge_raw = _agent_call(endpoint, model, api_key,
         "You are the final conservative Judge. Capital preservation comes first; NO TRADE is a good outcome. "
@@ -359,7 +371,7 @@ def _multi_review(endpoint: str, model: str, api_key: str, day, regime,
                                         else "large sample, edge not confirmed" if n >= ideas.MIN_PROVEN_TRADES
                                        else "small sample — insufficient evidence")})
     qty_by_symbol = candidates.set_index("symbol")["qty"].to_dict() if not candidates.empty else {}
-    plans = {r["symbol"]: {**{k: r[k] for k in ("status", "setup", "entry", "max_buy", "stop", "T1", "T2", "risk_pct")},
+    plans = {r["symbol"]: {**{k: r[k] for k in ("status", "setup", "entry", "max_buy", "stop", "T1", "T2", "stop_distance_pct")},
                            "qty": int(qty_by_symbol.get(r["symbol"], 0))} for r in records}
     return {"bull_opening": bull, "bear_rebuttal": bear, "bull_final_rebuttal": bull_reply,
             "judge": judge_raw, "verdict": verdict, "plans": plans, "setup_stats": stat_rows,
@@ -382,7 +394,7 @@ def _render_verdict(result: dict) -> None:
         st.markdown(f"- Why: {p['why']}\n- Main risk: {p['risk']}\n- Cancel if: {p['invalidation']}")
         if plan and p["verdict"] != "NO TRADE":
             st.caption(f"App plan · {plan['status']} · {plan['setup']} · buy ₹{plan['entry']:,.2f} (not above ₹{plan['max_buy']:,.2f}) · "
-                       f"stop ₹{plan['stop']:,.2f} ({plan['risk_pct']}%) · T1 ₹{plan['T1']:,.2f} · T2 ₹{plan['T2']:,.2f} · "
+                       f"stop ₹{plan['stop']:,.2f} ({plan['stop_distance_pct']}% below entry) · T1 ₹{plan['T1']:,.2f} · T2 ₹{plan['T2']:,.2f} · "
                        f"shares {plan['qty']:,} (already scaled for market and evidence)")
     if verdict["next_step"]:
         st.info(verdict["next_step"])
@@ -502,7 +514,8 @@ def _render_multi_agent(settings: dict, kind: str = "breakout") -> None:
     with st.expander("Current candidate evidence", expanded=False):
         cols = [c for c in ("symbol", "setup_name", "ready", "score", "sector", "rs", "close",
                             "entry", "stop", "t1", "t2", "risk_pct") if c in candidates.columns]
-        st.dataframe(candidates[cols], hide_index=True, width="stretch")
+        view = candidates[cols].rename(columns={"risk_pct": "stop distance % of entry"})
+        st.dataframe(view, hide_index=True, width="stretch")
     st.caption(
         f"The review sends all {len(candidates)} candidates in compact form, with setup history, to your "
         "configured provider only after you click Run. Setup win rate is not a per-stock prediction."
