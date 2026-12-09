@@ -37,8 +37,8 @@ same candidate details again unless the user asks for a deeper analysis of one n
 Clearly say it covers SwingDesk's stored NSE symbols with available end-of-day data, not every public
 market or the open web. Explain the app rank and its limits, report why alternatives ranked lower, and
 leave the overall pick empty unless the tool returns a qualified candidate. The whole-market tool reviews
-fundamentals only for its stated top-ranked slice: never generalize those coverage counts to all active
-setups. If there is no qualified pick, still name the returned top_ranked_candidate_to_monitor as a
+fundamentals for its stated scope (top-ranked setups plus every READY setup): never generalize those
+coverage counts to all active setups. If there is no qualified pick, still name the returned top_ranked_candidate_to_monitor as a
 watchlist-only example, with its actual action and missing checks; never call it READY or recommend entry.
 Use action_counts_filtered and market_gate verbatim for population and gate claims. Never infer a failed
 market gate from a missing best candidate.
@@ -212,10 +212,10 @@ def _search_whole_market(limit: int = 5, sector: str | None = None,
     total = len(frame)
     action_counts_filtered = {str(k): int(v) for k, v in frame["Action"].value_counts(dropna=False).items()}
     ready_count_filtered = action_counts_filtered.get("Ready", 0)
-    # Screen the top-ranked slice for fundamentals before naming a leader. Keep the
-    # visible list bounded while avoiding a false "no pick" just because the caller
-    # requested a short display list.
-    selected = frame.head(25)
+    # Review the top-ranked slice plus every READY candidate so a strong but lower-
+    # ranked setup is not silently excluded from the final eligibility checks.
+    selected = pd.concat([frame.head(25), frame[frame["Action"] == "Ready"]])
+    selected = selected.drop_duplicates("Symbol").sort_values(["Rank", "RS"], ascending=False, na_position="last")
     runs = analysis.runner.runs(1)
     scan_asof = pd.to_datetime(runs.iloc[0]["asof"]).date() if not runs.empty and pd.notna(runs.iloc[0].get("asof")) else None
     market = _market_status()
@@ -312,7 +312,7 @@ def _search_whole_market(limit: int = 5, sector: str | None = None,
     if ready_count_filtered == 0:
         no_pick_reasons.append(f"No READY action in the full filtered active-setup set ({ready_count_filtered}/{total}).")
     if best is None:
-        no_pick_reasons.append("No candidate among the top 25 rank-reviewed setups passed every pick check.")
+        no_pick_reasons.append("No candidate among the top 25 ranked setups plus all READY setups passed every pick check.")
     return _safe({"market_data_date": market_date, "market_data_age_days": market_data_age_days,
                   "scanboard_setup_date": scan_asof,
                   "covered_universe_symbols": int(len(analysis._overview(data.stamp()))),
@@ -321,7 +321,7 @@ def _search_whole_market(limit: int = 5, sector: str | None = None,
                   "fundamental_candidates_checked": len(comparisons),
                   "fundamental_coverage_counts_review_slice": coverage,
                   "shown": len(visible),
-                  "fundamental_review_scope": "Top 25 app-ranked active setups were checked; the visible list follows the requested limit and includes the leading eligible pick if it falls outside that list.",
+                  "fundamental_review_scope": "Fundamentals were checked for the top 25 app-ranked active setups plus every READY setup in the filtered universe; the visible list follows the requested limit and includes the leading eligible pick if it falls outside that list.",
                   "filters": {"sector": sector, "cap_bucket": cap_bucket, "minimum_turnover_cr": minimum_turnover_cr,
                               "liquid_only": True, "must_have_existing_scanboard_setup": True},
                   "market_gate": {"v2_state": v2.get("state"), "v1_state": v1.get("state"),
@@ -332,7 +332,7 @@ def _search_whole_market(limit: int = 5, sector: str | None = None,
                   "top_ranked_candidate_to_monitor": ({k: watch_candidate.get(k) for k in ("symbol", "app_rank", "action", "setup", "not_selected_because", "review_flags")} if watch_candidate and best is None else None),
                   "no_pick_reason": None if best else " ".join(no_pick_reasons),
                   "candidates": visible,
-                  "response_guidance": "Separate full-pool action counts from top-slice fundamentals coverage. A monitor candidate is watchlist-only. Report a gate blocker only when blocks_new_entries is true.",
+                  "response_guidance": "Separate full-pool action counts from the stated fundamentals-review scope. A monitor candidate is watchlist-only. Report a gate blocker only when blocks_new_entries is true.",
                   "scope_warning": "Search covers only symbols in SwingDesk's stored NSE indicator/universe data. It does not query every listed security or the open web. Fundamentals snapshot age is retrieval age, not the underlying filing date. Historical or incomplete data can mislead; this is research, not a profit forecast or order."})
 
 
