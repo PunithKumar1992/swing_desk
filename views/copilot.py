@@ -18,7 +18,8 @@ from views import ai_research, analysis, ideas
 
 MAX_TOOL_ROUNDS = 4
 MAX_TOOL_CALLS = 8
-MAX_HISTORY_MESSAGES = 12
+MAX_HISTORY_MESSAGES = 6
+MAX_HISTORY_CHARACTERS = 2400
 
 SYSTEM_PROMPT = """You are SwingDesk Copilot, a cautious research assistant for swing trading.
 Use the supplied read-only tools to check current app data before answering questions about the market,
@@ -31,6 +32,8 @@ compare_swing_candidates before choosing. Report a candidate only when the relev
 otherwise explain why no pick qualifies. Explain why alternatives ranked lower using returned fields.
 Never turn the model's opinion into an app verdict or calculate a new composite score.
 For whole-market requests, call search_whole_market instead of the Trade Ideas pool tools.
+That tool already returns the shortlist's technical, fundamentals, and debt evidence; do not fetch the
+same candidate details again unless the user asks for a deeper analysis of one named stock.
 Clearly say it covers SwingDesk's stored NSE symbols with available end-of-day data, not every public
 market or the open web. Explain the app rank and its limits, report why alternatives ranked lower, and
 leave the overall pick empty unless the tool returns a qualified candidate. The whole-market tool reviews
@@ -78,12 +81,12 @@ TOOLS = [
          "cap_bucket": {"type": "string", "enum": ["large", "mid", "small", "micro"]},
          "limit": {"type": "integer", "minimum": 1, "maximum": 10}},
          "required": ["pool"], "additionalProperties": False}}},
-    {"type": "function", "function": {"name": "search_whole_market", "description": "Search SwingDesk's full stored NSE coverage using its stock-analysis ranking, then return technical and fundamental/debt evidence for the leading active setups. This is not the current Trade Ideas shortlist and does not search the open web.",
+    {"type": "function", "function": {"name": "search_whole_market", "description": "Search SwingDesk's full stored NSE coverage using its stock-analysis ranking, then return concise technical and fundamental/debt evidence for the top active setups. Use for unrestricted or 'best profitable stock' requests. Not the current Trade Ideas shortlist and not open-web search.",
      "parameters": {"type": "object", "properties": {
          "sector": {"type": "string"},
          "cap_bucket": {"type": "string", "enum": ["large", "mid", "small", "micro"]},
          "minimum_turnover_cr": {"type": "number", "minimum": 0},
-         "limit": {"type": "integer", "minimum": 1, "maximum": 10}},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 5}},
          "additionalProperties": False}}},
     {"type": "function", "function": {"name": "get_technical_analysis", "description": "Read end-of-day trend, momentum, relative strength, volatility, and sector evidence for one stock.",
      "parameters": {"type": "object", "properties": {
@@ -185,7 +188,7 @@ def _search_candidates(pool: str, limit: int = 10, sector: str | None = None,
     return packet
 
 
-def _search_whole_market(limit: int = 10, sector: str | None = None,
+def _search_whole_market(limit: int = 5, sector: str | None = None,
                          cap_bucket: str | None = None, minimum_turnover_cr: float = 0) -> dict:
     """Rank the whole locally covered NSE universe, then add evidence for the leading active setups."""
     frame = analysis._overview(data.stamp()).copy()
@@ -289,7 +292,7 @@ def _search_whole_market(limit: int = 10, sector: str | None = None,
         for item in comparisons:
             if item["symbol"] != best["symbol"] and item["eligible_for_leading_pick"]:
                 item["not_selected_because"] = f"Lower SwingDesk Stock Analysis rank ({item['app_rank']}) than {best['symbol']} ({best['app_rank']}); this is not a future-return comparison."
-    visible = comparisons[:max(1, min(int(limit), 10))]
+    visible = comparisons[:max(1, min(int(limit), 5))]
     if best and all(r["symbol"] != best["symbol"] for r in visible):
         visible.append(best)
     coverage = {
@@ -325,11 +328,11 @@ def _search_whole_market(limit: int = 10, sector: str | None = None,
                                   "max_new_entries": max_entries, "status_known": market_gate_known,
                                   "blocks_new_entries": market_block},
                   "rank_method": "SwingDesk Stock Analysis Rank: 40% trend template + 30% relative-strength rating + 30% best existing Scan Board setup score. It is a sorting aid, not a probability or profitability score.",
-                  "best_supported_candidate": best,
-                  "top_ranked_candidate_to_monitor": watch_candidate if best is None else None,
+                  "best_supported_candidate": ({k: best.get(k) for k in ("symbol", "app_rank", "action", "setup", "eligible_for_leading_pick")} if best else None),
+                  "top_ranked_candidate_to_monitor": ({k: watch_candidate.get(k) for k in ("symbol", "app_rank", "action", "setup", "not_selected_because", "review_flags")} if watch_candidate and best is None else None),
                   "no_pick_reason": None if best else " ".join(no_pick_reasons),
                   "candidates": visible,
-                  "response_guidance": "State full filtered action counts separately from top-slice fundamentals coverage. If there is no qualified candidate, give the top-ranked candidate_to_monitor strictly as a watchlist example and state its returned action and specific blockers. Mention market-gate blocker only when market_gate.blocks_new_entries is true; do not infer it from no_pick_reason.",
+                  "response_guidance": "Separate full-pool action counts from top-slice fundamentals coverage. A monitor candidate is watchlist-only. Report a gate blocker only when blocks_new_entries is true.",
                   "scope_warning": "Search covers only symbols in SwingDesk's stored NSE indicator/universe data. It does not query every listed security or the open web. Fundamentals snapshot age is retrieval age, not the underlying filing date. Historical or incomplete data can mislead; this is research, not a profit forecast or order."})
 
 
@@ -564,10 +567,20 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
     """Run a bounded function-calling loop; every exposed tool is read-only."""
     url = endpoint.strip().rstrip("/") + "/chat/completions"
     # Streamlit stores display metadata (for example, tool names) alongside assistant
-    # messages. The provider accepts only the standard chat message fields.
-    recent = [{"role": item.get("role"), "content": item.get("content", "")}
-              for item in messages[-MAX_HISTORY_MESSAGES:]
-              if item.get("role") in ("user", "assistant") and isinstance(item.get("content", ""), str)]
+    # messages. Keep only a compact recent context so old research answers do not
+    # consume the provider's TPM budget on every follow-up.
+    recent_reversed = []
+    remaining_chars = MAX_HISTORY_CHARACTERS
+    for item in reversed(messages[-MAX_HISTORY_MESSAGES:]):
+        role, content = item.get("role"), item.get("content", "")
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            continue
+        keep = min(1200 if role == "user" else 500, remaining_chars)
+        if keep <= 0:
+            break
+        recent_reversed.append({"role": role, "content": content[-keep:]})
+        remaining_chars -= min(len(content), keep)
+    recent = list(reversed(recent_reversed))
     if recent and recent[0].get("role") == "assistant":
         recent = recent[1:]  # keep each retained conversation anchored by a user turn
     thread = [{"role": "system", "content": SYSTEM_PROMPT}, *recent]
@@ -593,11 +606,23 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
                     raise
                 time.sleep(0.5 * (2 ** attempt))
                 continue
+            if response.status_code == 429:
+                try:
+                    error_obj = response.json().get("error", {})
+                    error_text = str(error_obj.get("message", "") if isinstance(error_obj, dict) else error_obj)
+                except (ValueError, AttributeError):
+                    error_text = response.text
+                if "tokens per minute" in error_text.lower() or re.search(r"\bTPM\b", error_text):
+                    wait_match = re.search(r"try again in\s+([\d.]+)s", error_text, re.IGNORECASE)
+                    if wait_match:
+                        response.headers.setdefault("Retry-After", wait_match.group(1))
+                    elif not response.headers.get("Retry-After"):
+                        break
             if response.status_code not in (429, 500, 502, 503, 504) or attempt == 2:
                 break
             retry_after = response.headers.get("Retry-After")
             try:
-                delay = min(max(float(retry_after), 0.2), 4.0) if retry_after else (0.5 * (2 ** attempt))
+                delay = min(max(float(retry_after), 0.2), 8.0) if retry_after else (0.5 * (2 ** attempt))
             except ValueError:
                 delay = 0.5 * (2 ** attempt)
             time.sleep(delay)
@@ -615,7 +640,7 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
         raise ValueError(f"AI provider rejected the request (HTTP {response.status_code}): {detail}")
 
     for _ in range(MAX_TOOL_ROUNDS):
-        response = post_completion(request_body(1800, "auto"))
+        response = post_completion(request_body(900, "auto"))
         choices = response.json().get("choices") or []
         if not choices:
             raise ValueError("The model returned no response.")
@@ -648,7 +673,7 @@ def run_copilot(endpoint: str, model: str, api_key: str, messages: list[dict]) -
         if len(called) >= MAX_TOOL_CALLS:
             break
     # If the tool budget is exhausted, ask for a grounded summary without giving another tool round.
-    response = post_completion(request_body(1200, "none"))
+    response = post_completion(request_body(700, "none"))
     choices = response.json().get("choices") or []
     content = choices[0].get("message", {}).get("content") if choices else None
     if not isinstance(content, str) or not content.strip():
