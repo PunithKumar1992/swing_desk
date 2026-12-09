@@ -24,6 +24,7 @@ MAX_HISTORY_CHARACTERS = 2400
 SYSTEM_PROMPT = """You are SwingDesk Copilot, a cautious research assistant for swing trading.
 Use the supplied research tools to check current app data before answering questions about the market,
 ideas, historical setup evidence, or portfolio risk. Clearly state the data date and source.
+Use watchlist, journal, paper-history, sector, radar, earnings, and app-help tools for questions in those areas; never claim user records exist unless the corresponding tool returns them.
 The write tools only stage an action for the user. Never claim a write is complete until the user confirms
 it in SwingDesk and the app reports success. Only stage a write when the user explicitly asks for it.
 Paper trade plans use current SwingDesk Trade Ideas levels; never invent levels or create broker orders.
@@ -112,6 +113,22 @@ TOOLS = [
          "required": ["setup_id"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "get_portfolio_risk", "description": "Read current open risk and sector concentration from the journal.",
      "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_watchlist", "description": "Read the user's SwingDesk watchlist with tier, setup, levels, notes, and latest available close. Never interpret a watchlist row as an instruction to trade.",
+     "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_trade_journal", "description": "Read recorded open and closed journal trades, optionally filtered by symbol. These are user-entered records and may not match broker holdings.",
+     "parameters": {"type": "object", "properties": {"symbol": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_paper_trade_history", "description": "Read simulated paper plans and outcomes, optionally filtered by status. This is not a broker portfolio.",
+     "parameters": {"type": "object", "properties": {"status": {"type": "string", "enum": ["PENDING", "OPEN", "CLOSED", "EXPIRED", "CANCELLED"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_sector_rotation", "description": "Read latest sector performance, relative strength, breadth, and SwingDesk interest score.",
+     "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 20}}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_interest_radar", "description": "Read latest SwingDesk radar signals such as unusual activity, quiet builds, and large trades; signals are leads for review, not buy recommendations.",
+     "parameters": {"type": "object", "properties": {"signal_type": {"type": "string", "enum": ["AWAKE HC", "AWAKE", "QUIET BUILD", "BIG BUY", "BIG SELL"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 20}}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_screener_results", "description": "Read latest stored results from SwingDesk's rule-based screeners, optionally for one screen ID (S1-S19). These are scan matches, not trade instructions.",
+     "parameters": {"type": "object", "properties": {"screen_id": {"type": "string", "pattern": "^S([1-9]|1[0-9])$"}, "limit": {"type": "integer", "minimum": 1, "maximum": 30}}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_upcoming_earnings", "description": "Read stored upcoming earnings events for NSE symbols. Dates and coverage depend on the upstream data feed.",
+     "parameters": {"type": "object", "properties": {"symbol": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 30}}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_app_help", "description": "Explain SwingDesk pages, commands, terminology, and which Copilot tools can help with a task.",
+     "parameters": {"type": "object", "properties": {"topic": {"type": "string", "description": "The page, feature, or term the user asks about."}}, "additionalProperties": False}}},
     {"type": "function", "function": {"name": "propose_add_to_watchlist", "description": "Stage adding a validated NSE symbol to the user's SwingDesk watchlist. This does not write until the user confirms in the app.",
      "parameters": {"type": "object", "properties": {
          "symbol": {"type": "string"}, "note": {"type": "string", "description": "Optional note, max 500 characters."}},
@@ -150,7 +167,16 @@ def _safe(value):
 def _market_status() -> dict:
     regime = data.regime_row()
     v1 = None if regime is None else {"data_date": regime.get("date"), "state": regime.get("state"),
-                                      "risk_multiplier": regime.get("risk_mult")}
+                                      "score": regime.get("score"), "risk_multiplier": regime.get("risk_mult"),
+                                      "components": {k: regime.get(k) for k in ("c_trend", "c_breadth", "c_leadership", "c_distribution", "c_vol", "c_flow", "c_leaders")},
+                                      "distribution_days": regime.get("dist_days"), "follow_through_day": regime.get("ftd_flag"),
+                                      "notes": regime.get("notes")}
+    breadth = data.q("SELECT date,adv,dec,unch,adv_ratio,pct_above_ema20,pct_above_ema50,pct_above200,new_highs,new_lows,thrust_flag FROM market_breadth WHERE date=(SELECT max(date) FROM market_breadth)")
+    index_breadth = data.q("SELECT index_name,date,close,ret_1d,pct_above_ema20,pct_above_ema50,adv,dec,members FROM index_breadth WHERE date=(SELECT max(date) FROM index_breadth) ORDER BY members DESC")
+    flows = data.q("SELECT date,fii_net,dii_net FROM fii_dii ORDER BY date DESC LIMIT 1")
+    market_context = {"breadth": _safe(breadth.iloc[0].to_dict()) if not breadth.empty else None,
+                      "index_breadth": _safe(index_breadth.to_dict("records")),
+                      "latest_institutional_flows": _safe(flows.iloc[0].to_dict()) if not flows.empty else None}
     gate = data.q("SELECT * FROM market_gate ORDER BY date DESC LIMIT 1")
     if not gate.empty:
         row = gate.iloc[0].to_dict()
@@ -161,12 +187,12 @@ def _market_status() -> dict:
         return _safe({"data_date": row.get("date"), "v2_market_gate": {"state": row.get("final_state"),
                       "risk_multiplier": row.get("risk_mult"), "max_new_entries": row.get("max_new_entries"),
                       "minimum_grade": row.get("min_grade"), "reasons": reasons.get("reasons", []),
-                      "alerts": reasons.get("alerts", [])}, "v1_regime": v1,
+                      "alerts": reasons.get("alerts", [])}, "v1_regime": v1, **market_context,
                       "note": "Trade Ideas currently applies its own V1 regime. Keep the V1 and V2 readings distinct."})
     if regime is None:
         return {"status": "unavailable", "reason": "No market regime data is loaded."}
     return _safe({"data_date": regime.get("date"), "state": regime.get("state"),
-                  "risk_multiplier": regime.get("risk_mult"), "source": "V1 regime; V2 gate unavailable"})
+                  "risk_multiplier": regime.get("risk_mult"), **market_context, "source": "V1 regime; V2 gate unavailable"})
 
 
 def _candidate_packet(pool: str) -> dict:
@@ -532,12 +558,174 @@ def _setup_history(setup_id: str) -> dict:
 
 
 def _portfolio_risk() -> dict:
+    access_error = _private_data_access_error()
+    if access_error:
+        return {"status": "unavailable", "reason": access_error}
     capital = float(config.get("risk.capital"))
     fit = ideas._portfolio_fit(capital)
     return _safe({"open_positions_by_sector": fit["sec_counts"], "current_heat_pct": fit["heat_pct"],
                   "heat_limit_pct": fit["heat_lim"], "max_positions_per_sector": fit["max_sec"],
                   "capital_assumption": capital,
                   "note": "Calculated from journal entry-to-stop risk; it does not include unrecorded broker positions or gaps."})
+
+
+def _private_data_access_error() -> str | None:
+    """Keep user-specific records out of public-cloud sessions and provider requests."""
+    from swingdesk.core.cloud_sync import _secret, is_cloud
+    if is_cloud() and not _secret("APP_PASSWORD"):
+        return "Private watchlist and trading records are unavailable on this public deployment until APP_PASSWORD is configured in Streamlit Secrets."
+    if is_cloud() and not st.session_state.get("_cloud_authed"):
+        return "Unlock SwingDesk to let Copilot read private watchlist and trading records."
+    return None
+
+
+def _watchlist() -> dict:
+    access_error = _private_data_access_error()
+    if access_error:
+        return {"status": "unavailable", "reason": access_error}
+    rows = data.uq("""SELECT w.symbol, u.name, u.sector, u.cap_bucket, w.tier, w.tier_locked,
+                           w.added_on, w.pivot, w.stop, w.target, w.setup, w.notes, w.updated_at,
+                           p.c AS latest_close, p.date AS price_date
+                    FROM watchlist w LEFT JOIN universe u USING(symbol)
+                    LEFT JOIN prices_adj p ON p.symbol=w.symbol AND p.date=(SELECT max(date) FROM prices_adj WHERE symbol=w.symbol)
+                    ORDER BY w.tier, w.symbol""")
+    return _safe({"count": len(rows), "entries": rows.to_dict("records"),
+                  "note": "Watchlist tracking is not an order or a confirmed broker holding."})
+
+
+def _trade_journal(symbol: str | None = None, limit: int = 20) -> dict:
+    access_error = _private_data_access_error()
+    if access_error:
+        return {"status": "unavailable", "reason": access_error}
+    limit = max(1, min(int(limit), 50))
+    if symbol:
+        symbol, _, error = _validated_symbol(symbol)
+        if error:
+            return {"error": error}
+    query = "SELECT id,symbol,side,setup,entry_date,entry,stop,qty,exit_date,exit,fees,r_multiple,regime_at_entry,sector,cap_bucket,notes,updated_at FROM trades"
+    params = []
+    if symbol:
+        query += " WHERE symbol=?"
+        params.append(symbol)
+    query += " ORDER BY entry_date DESC, id DESC LIMIT ?"
+    params.append(limit)
+    rows = data.uq(query, *params)
+    return _safe({"shown": len(rows), "trades": rows.to_dict("records"),
+                  "note": "Journal records are user-entered; verify them against broker records. Open means exit_date is blank."})
+
+
+def _paper_history(status: str | None = None, limit: int = 20) -> dict:
+    access_error = _private_data_access_error()
+    if access_error:
+        return {"status": "unavailable", "reason": access_error}
+    limit = max(1, min(int(limit), 50))
+    query = "SELECT id,symbol,setup,kind,plan_date,plan_entry,max_buy,stop,t1,t2,qty,regime_state,verdict,score,status,entry_date,entry,exit_date,exit,exit_reason,r_multiple,pnl,t1_hit,cur_stop,last_close,notes,updated_at FROM paper_trades"
+    params = []
+    if status:
+        query += " WHERE status=?"
+        params.append(status)
+    query += " ORDER BY coalesce(entry_date,plan_date) DESC,id DESC LIMIT ?"
+    params.append(limit)
+    rows = data.uq(query, *params)
+    return _safe({"shown": len(rows), "paper_trades": rows.to_dict("records"),
+                  "note": "These are simulated records only and do not reflect or change broker positions."})
+
+
+def _sector_rotation(limit: int = 10) -> dict:
+    limit = max(1, min(int(limit), 20))
+    day = data.q("SELECT max(date) AS d FROM sector_daily")["d"].iloc[0]
+    if pd.isna(day):
+        return {"status": "unavailable", "reason": "No sector rotation data is loaded."}
+    rows = data.q("SELECT sector,quadrant,ret_1d,ret_5d,ret_21d,ret_63d,rs_ratio,rs_momentum,adv,dec,pct_above50,turnover_ratio,wake_count,interest_score,sudden_flag,members FROM sector_daily WHERE date=? ORDER BY interest_score DESC LIMIT ?", day, limit)
+    return _safe({"data_date": day, "sectors": rows.to_dict("records"),
+                  "note": "Sector strength and interest are descriptive signals, not forecasts."})
+
+
+def _interest_radar(signal_type: str | None = None, limit: int = 10) -> dict:
+    limit = max(1, min(int(limit), 20))
+    day = data.q("SELECT max(date) AS d FROM interest_signals")["d"].iloc[0]
+    if pd.isna(day):
+        return {"status": "unavailable", "reason": "No interest radar signals are loaded."}
+    query = """SELECT s.symbol,u.name,coalesce(u.sector,'Unmapped') AS sector,u.cap_bucket,
+                      s.signal_type,s.dormant_days,s.rvol,s.turnover_x,s.deliv_pct,s.deliv_x,s.ticket_x,
+                      s.money_type,s.oi_signal,s.deal_flag,s.ret_1,s.score,p.c AS close,p.turnover
+               FROM interest_signals s LEFT JOIN universe u USING(symbol)
+               LEFT JOIN prices_adj p ON p.symbol=s.symbol AND p.date=s.date WHERE s.date=?"""
+    params = [day]
+    if signal_type:
+        query += " AND s.signal_type=?"
+        params.append(signal_type)
+    query += " ORDER BY s.score DESC LIMIT ?"
+    params.append(limit)
+    rows = data.q(query, *params)
+    return _safe({"data_date": day, "shown": len(rows), "signals": rows.to_dict("records"),
+                  "note": "Radar is an attention signal, not a validated swing setup or trade recommendation."})
+
+
+def _screener_results(screen_id: str | None = None, limit: int = 15) -> dict:
+    from swingdesk.engines.screeners import BY_ID
+    limit = max(1, min(int(limit), 30))
+    if screen_id and screen_id not in BY_ID:
+        return {"error": "Unknown screen ID. Use one of the app's configured S1-S19 screens."}
+    day = data.q("SELECT max(date) AS d FROM screen_results")["d"].iloc[0]
+    if pd.isna(day):
+        return {"status": "unavailable", "reason": "No screener results are loaded."}
+    query = """SELECT sr.screen_id,sr.symbol,u.name,u.sector,u.cap_bucket,sr.setup,sr.score,sr.rank,
+                      sr.pivot,sr.stop,sr.details_json
+               FROM screen_results sr LEFT JOIN universe u USING(symbol) WHERE sr.date=?"""
+    params = [day]
+    if screen_id:
+        query += " AND sr.screen_id=?"
+        params.append(screen_id)
+    query += " ORDER BY sr.score DESC,sr.rank LIMIT ?"
+    params.append(limit)
+    rows = data.q(query, *params)
+    return _safe({"data_date": day, "shown": len(rows), "screen_id": screen_id or "all",
+                  "results": rows.to_dict("records"),
+                  "note": "A screen match is a rule-based condition. Confirm the current market gate and full evidence before considering a setup."})
+
+
+def _upcoming_earnings(symbol: str | None = None, limit: int = 15) -> dict:
+    limit = max(1, min(int(limit), 30))
+    today = data.latest_date()
+    if today is None:
+        return {"status": "unavailable", "reason": "No market date is loaded."}
+    query = "SELECT e.symbol,u.name,e.date,e.purpose,e.source FROM earnings_calendar e LEFT JOIN universe u USING(symbol) WHERE e.date>=?"
+    params = [today]
+    if symbol:
+        symbol, _, error = _validated_symbol(symbol)
+        if error:
+            return {"error": error}
+        query += " AND e.symbol=?"
+        params.append(symbol)
+    query += " ORDER BY e.date,e.symbol LIMIT ?"
+    params.append(limit)
+    rows = data.q(query, *params)
+    return _safe({"as_of_market_date": today, "events": rows.to_dict("records"),
+                  "note": "Calendar coverage and dates depend on the configured upstream feed; confirm with the exchange/company."})
+
+
+def _app_help(topic: str = "") -> dict:
+    pages = {
+        "Market Dashboard": "Market overview and index snapshots.", "Market Pulse": "Regime, breadth, and market gate context.",
+        "Sector Rotation": "Sector relative strength, momentum, breadth, and interest.", "Interest Radar": "Unusual activity and quiet-build signals.",
+        "Screeners": "Rule-based scans and historical screen results.", "Stock Workspace": "Single-symbol chart, evidence, notes, and planning.",
+        "Trade Plan": "Watchlist tiers, position sizing, holdings journal, and short watchlist.",
+        "Backtest & Journal": "Backtests, paper-trade simulation, and recorded-trade review.",
+        "Trade Ideas": "Current breakout and pullback candidates with app verdicts.", "Morning Briefing": "Daily market summary.",
+        "Focus List": "Watchlist and upcoming review priorities.", "Entry Tickets": "Planning/checklist view; does not submit broker orders.",
+        "Chart Gym": "Chart-reading practice.", "Scan Board": "Run and inspect setup scans.",
+        "Stock Analysis": "Technical and stored fundamental analysis.", "AI Research": "Provider configuration and AI-assisted evidence summaries.",
+        "AI Copilot": "Ask research questions or stage confirmed app-local watchlist, note, and paper-plan changes.",
+    }
+    terms = {"READY": "The app's setup state indicates it meets the scan's readiness conditions; it is not a profit prediction.",
+             "PAPER": "A simulated research idea or paper plan, not a real order.",
+             "market gate": "Daily risk posture and entry limits; max_new_entries counts positions and is not an account-risk budget.",
+             "R multiple": "Trade result or planned risk expressed in units of initial risk.",
+             "relative strength": "A measure of performance versus a reference market or peer group; it does not mean RSI."}
+    return {"pages": pages, "terms": terms, "topic": topic,
+            "available_copilot_tools": [x["function"]["name"] for x in TOOLS],
+            "limits": "Copilot can only read the connected SwingDesk snapshot and app-local records. It cannot browse every public market, guarantee returns, or place/manage broker orders."}
 
 
 def _validated_symbol(symbol: str) -> tuple[str | None, dict | None, str | None]:
@@ -769,6 +957,28 @@ def _execute_tool(name: str, args: dict) -> dict:
         return _setup_history(str(args.get("setup_id", "")))
     if name == "get_portfolio_risk":
         return _portfolio_risk()
+    if name == "get_watchlist":
+        return _watchlist()
+    if name == "get_trade_journal":
+        return _trade_journal(args.get("symbol"), args.get("limit", 20))
+    if name == "get_paper_trade_history":
+        status = args.get("status")
+        if status is not None and status not in ("PENDING", "OPEN", "CLOSED", "EXPIRED", "CANCELLED"):
+            return {"error": "Invalid paper-trade status."}
+        return _paper_history(status, args.get("limit", 20))
+    if name == "get_sector_rotation":
+        return _sector_rotation(args.get("limit", 10))
+    if name == "get_interest_radar":
+        signal_type = args.get("signal_type")
+        if signal_type is not None and signal_type not in ("AWAKE HC", "AWAKE", "QUIET BUILD", "BIG BUY", "BIG SELL"):
+            return {"error": "Invalid radar signal type."}
+        return _interest_radar(signal_type, args.get("limit", 10))
+    if name == "get_screener_results":
+        return _screener_results(args.get("screen_id"), args.get("limit", 15))
+    if name == "get_upcoming_earnings":
+        return _upcoming_earnings(args.get("symbol"), args.get("limit", 15))
+    if name == "get_app_help":
+        return _app_help(str(args.get("topic") or ""))
     if name == "propose_add_to_watchlist":
         return _stage_watchlist_action(args)
     if name == "propose_remove_from_watchlist":
