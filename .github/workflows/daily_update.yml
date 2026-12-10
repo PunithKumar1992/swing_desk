@@ -11,6 +11,8 @@ on:
     - cron: "43 16 * * 1-5"
     # 7:41 AM IST (02:11 UTC) Monday-Friday: morning global cues refresh
     - cron: "11 2 * * 1-5"
+    # 10:15 AM IST (04:45 UTC) Monday-Friday: catch up if the previous session's EOD data was missed
+    - cron: "45 4 * * 1-5"
   workflow_dispatch:
     inputs:
       mode:
@@ -65,6 +67,22 @@ jobs:
         run: |
           if [ "${{ github.event.inputs.mode }}" = "cues-only" ] || [ "${{ github.event.schedule }}" = "11 2 * * 1-5" ]; then
             python update.py --cues-only
+          elif [ "${{ github.event.schedule }}" = "45 4 * * 1-5" ]; then
+            # Retry a missed NSE session in the morning, after the prior evening's bhavcopy should be available.
+            NEEDS_EOD=$(python - <<'PY'
+          from swingdesk.core import calendar, db
+          target = calendar.target_date()
+          with db.market(read_only=True) as con:
+              latest = con.execute("SELECT max(date) FROM prices_raw").fetchone()[0]
+          print("yes" if latest is None or latest < target else "no")
+          PY
+            )
+            if [ "$NEEDS_EOD" = "yes" ]; then
+              echo "Latest stored prices are behind the expected session; running the full EOD catch-up."
+              python update.py || { echo "Catch-up failed, retrying in 10 minutes"; sleep 600; python update.py; }
+            else
+              echo "Latest stored prices already include the expected session; no EOD catch-up needed."
+            fi
           else
             # NSE sometimes refuses GitHub's servers for a while (HTTP 403). One retry after a pause;
             # it only loads the days still missing.

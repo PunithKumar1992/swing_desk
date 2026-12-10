@@ -283,7 +283,7 @@ def _cloud_update_panel() -> None:
             if cloud_sync.ensure_cloud_data(force=True):
                 st.rerun(scope="app")
             st.toast("You already have the latest data.")
-        st.caption("Scheduled on weekdays at 7:47 PM and 10:13 PM IST. Other maintenance actions run only on your own computer.")
+        st.caption("Scheduled weekdays: EOD updates at 7:47 PM and 10:13 PM IST, global cues at 7:41 AM, and a 10:15 AM catch-up when the latest session is missing.")
 
 
 def _actions_panel(col) -> None:
