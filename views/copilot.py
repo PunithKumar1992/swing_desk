@@ -243,7 +243,18 @@ def _search_whole_market(limit: int = 5, sector: str | None = None,
     dates = data.q("SELECT max(date) AS data_date FROM indicators")
     market_date = pd.to_datetime(dates.iloc[0]["data_date"]).date() if not dates.empty and pd.notna(dates.iloc[0]["data_date"]) else None
     market_data_age_days = (date.today() - market_date).days if market_date else None
-    market_data_recent = market_data_age_days is not None and 0 <= market_data_age_days <= 7
+    failed_target = data.q("""
+        WITH latest AS (
+            SELECT run_id FROM run_log
+            WHERE run_id LIKE 'update-%'
+            ORDER BY run_time DESC LIMIT 1
+        )
+        SELECT 1 AS stale FROM run_log l JOIN latest USING (run_id)
+        WHERE l.step = 'target' AND l.status = 'WARN'
+        LIMIT 1
+    """)
+    market_data_recent = (market_data_age_days is not None and 0 <= market_data_age_days <= 7
+                          and failed_target.empty)
     frame["Turnover Cr"] = pd.to_numeric(frame["Turnover Cr"], errors="coerce")
     frame["Rank"] = pd.to_numeric(frame["Rank"], errors="coerce")
     frame["Setups"] = pd.to_numeric(frame["Setups"], errors="coerce").fillna(0)
@@ -305,7 +316,9 @@ def _search_whole_market(limit: int = 5, sector: str | None = None,
         elif not market_gate_known:
             selection_reason = "Market gate/regime status is unavailable; eligibility cannot be confirmed."
         elif not market_data_recent:
-            selection_reason = f"Latest end-of-day data is {market_data_age_days} days old; refresh market data before selecting."
+            selection_reason = ("The latest scheduled update did not load its expected market session; refresh before selecting."
+                                if not failed_target.empty else
+                                f"Latest end-of-day data is {market_data_age_days} days old; refresh market data before selecting.")
         elif not date_aligned:
             selection_reason = f"Latest market data ({market_date}) and Scan Board setup data ({scan_asof}) are not aligned."
         elif row["Action"] != "Ready":

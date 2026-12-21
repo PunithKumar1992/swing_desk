@@ -256,6 +256,9 @@ def daily_update(target: date | None = None, wait: bool = False, full: bool = Fa
                 rl.add("backup", "OK", message=b)
             if not loaded_target:
                 rl.add("target", "WARN", message=f"{target} not published yet; ran engines on {last}")
+                # Keep the existing data available for research, but make the update
+                # unsuccessful so schedulers and the UI don't report stale data as fresh.
+                ok = False
         except QualityError as e:
             rl.add("quality", "FAIL", message=str(e))
             ok = False

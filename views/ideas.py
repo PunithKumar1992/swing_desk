@@ -540,6 +540,23 @@ def render() -> None:
     if not dates:
         ui.empty("Run the update from Data & Settings first.", "No screener results yet")
         return
+    # A pipeline run can compute screens from the previous session when today's
+    # bhavcopy has not arrived. Do not present those screens as today's ideas.
+    stale_update = data.q("""
+        WITH latest AS (
+            SELECT run_id FROM run_log
+            WHERE run_id LIKE 'update-%'
+            ORDER BY run_time DESC LIMIT 1
+        )
+        SELECT l.message FROM run_log l JOIN latest USING (run_id)
+        WHERE l.step = 'target' AND l.status = 'WARN'
+        LIMIT 1
+    """)
+    if not stale_update.empty:
+        ui.html_block("<div class='sd-warn'><b>Trade ideas paused:</b> the latest scheduled update did not load the expected market session. "
+                      "Refresh after the exchange data is available; the stored results may be from an earlier session.</div>")
+        st.caption(str(stale_update.iloc[0]["message"]))
+        return
     day = dates[0]
     rg = data.regime_row(day)
     state = rg["state"] if rg is not None else "GREEN"

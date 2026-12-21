@@ -77,7 +77,9 @@ def _simulate(sym_df: pd.DataFrame, i0: int, pivot: float, stop: float, p: BTPar
     exit_px, reason, k = None, None, t
     for k in range(t, len(sym_df)):
         if p.use_stop and l[k] <= stop:
-            exit_px, reason = min(o[k], stop) if k > t else stop, "stop"
+            # A stop-market order fills at the open when price gaps below the stop,
+            # including on the entry day; otherwise assume the stop price.
+            exit_px, reason = min(o[k], stop), "stop"
             break
         if h[k] >= target:
             exit_px, reason = max(o[k], target) if k > t else target, "target"
