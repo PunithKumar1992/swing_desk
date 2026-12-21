@@ -116,7 +116,6 @@ def session_resource():
     return FeedSession()
 
 
-st.set_page_config(page_title="SwingDesk Intraday", page_icon="📈", layout="wide")
 st.title("SwingDesk · Intraday")
 st.caption("Separate personal live-market workspace · manual execution only")
 st.info(
