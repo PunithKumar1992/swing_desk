@@ -63,8 +63,16 @@ def _simulate(sym_df: pd.DataFrame, i0: int, pivot: float, stop: float, p: BTPar
     elif p.entry == "trigger":
         if not (pivot and h[t] >= pivot):
             return None
+        max_gap = float(p.extra.get("max_entry_gap_pct", config.get("backtest.max_entry_gap_pct", 1.0))) / 100
+        if o[t] > pivot * (1 + max_gap):
+            return None  # no fill when the next session gaps beyond the planned chase limit
         entry = max(o[t], pivot) * (1 + slip)
     else:
+        max_gap = float(p.extra.get("max_entry_gap_pct", config.get("backtest.max_entry_gap_pct", 1.0))) / 100
+        pivot_anchor = float(pivot) if pivot is not None and not np.isnan(pivot) else 0.0
+        anchor = max(pivot_anchor, float(c[i0]))
+        if anchor > 0 and o[t] > anchor * (1 + max_gap):
+            return None
         entry = o[t] * (1 + slip)
     if not stop or stop >= entry or np.isnan(stop):
         stop = entry - float(config.get("risk.atr_stop_mult", 1.5)) * (atr if atr and not np.isnan(atr) else entry * 0.05)
@@ -238,8 +246,20 @@ def run(con: duckdb.DuckDBPyConnection, p: BTParams, diagnostics: bool = True,
         stats, eq = _stats(T, p.risk_per_trade_pct)
         eq_d = daily_equity(T, by_sym, p.risk_per_trade_pct)
         if not eq_d.empty:  # drawdown on daily marked equity: open trades that fall together show up as one deep dip
+            sessions = con.execute("SELECT DISTINCT date FROM prices_raw WHERE date BETWEEN ? AND ? ORDER BY date",
+                                   [T["entry_date"].min(), T["exit_date"].max()]).df()
+            if not sessions.empty:
+                eq_d = sessions.merge(eq_d, on="date", how="left").sort_values("date")
+                eq_d["equity"] = eq_d["equity"].ffill().fillna(1.0)
             stats["max_drawdown_closed_pct"] = stats["max_drawdown_pct"]
             stats["max_drawdown_pct"] = round(float((eq_d["equity"] / eq_d["equity"].cummax() - 1).min() * 100), 2)
+            daily_prev = np.r_[1.0, eq_d["equity"].to_numpy(float)[:-1]]
+            daily_ret = eq_d["equity"].to_numpy(float) / daily_prev - 1
+            if len(daily_ret) >= 2 and float(np.std(daily_ret, ddof=1)) > 0:
+                stats["daily_sharpe"] = round(float(np.mean(daily_ret) / np.std(daily_ret, ddof=1) * np.sqrt(252)), 2)
+            downside_dev = float(np.sqrt(np.mean(np.minimum(daily_ret, 0) ** 2)))
+            if downside_dev > 0:
+                stats["daily_sortino"] = round(float(np.mean(daily_ret) / downside_dev * np.sqrt(252)), 2)
             stats["portfolio_return_pct"] = round((float(eq_d["equity"].iloc[-1]) - 1) * 100, 2)
             eq = eq_d
         bench_name = str(config.get("benchmark", "NIFTY 500"))
@@ -248,6 +268,9 @@ def run(con: duckdb.DuckDBPyConnection, p: BTParams, diagnostics: bool = True,
         if len(bench) >= 2 and float(bench["close"].iloc[0]) > 0:
             stats["benchmark_name"] = bench_name
             stats["benchmark_return_pct"] = round((float(bench["close"].iloc[-1]) / float(bench["close"].iloc[0]) - 1) * 100, 2)
+            bench_ret = bench["close"].pct_change().dropna().to_numpy(float)
+            if len(bench_ret) >= 2 and float(np.std(bench_ret, ddof=1)) > 0:
+                stats["benchmark_daily_sharpe"] = round(float(np.mean(bench_ret) / np.std(bench_ret, ddof=1) * np.sqrt(252)), 2)
             if stats.get("portfolio_return_pct") is not None:
                 stats["return_vs_benchmark_pp"] = round(stats["portfolio_return_pct"] - stats["benchmark_return_pct"], 2)
         br = {k: _group_stats(T, k) for k in ("regime", "sector", "cap_bucket", "exit_reason")}
