@@ -14,3 +14,4 @@ openpyxl>=3.1
 truststore>=0.9
 certifi
 pytest>=8
+upstox-python-sdk>=2.21

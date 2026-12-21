@@ -1,0 +1,3 @@
+streamlit>=1.56
+pandas>=2.2
+upstox-python-sdk>=2.21

@@ -6,12 +6,24 @@ import streamlit as st
 st.set_page_config(page_title="SwingDesk", page_icon=":material/candlestick_chart:", layout="wide",
                    initial_sidebar_state="expanded")
 
-from swingdesk.core import cloud_sync, db, user_sync  # noqa: E402
+from swingdesk.core import cloud_sync  # noqa: E402
+
+# A single deployed entry point offers two workspaces. Intraday dispatches into
+# its isolated app before SwingDesk's market DB, sync, or page modules are loaded.
+cloud_sync.check_password()
+workspace = st.sidebar.radio("Workspace", ["Swing", "Intraday"], horizontal=True, key="workspace_mode")
+if workspace == "Intraday":
+    import runpy
+    from pathlib import Path
+
+    runpy.run_path(str(Path(__file__).parent / "intraday_terminal" / "app.py"), run_name="intraday_workspace")
+    st.stop()
+
+from swingdesk.core import db, user_sync  # noqa: E402
 from ui import shell, theme  # noqa: E402
 from views import analysis, briefing, copilot, dashboard, data_page, entry, focus, gym, ideas, lab, plan, pulse, radar, scanboard, screens, sectors, stock, ai_research  # noqa: E402
 
 theme.inject()
-cloud_sync.check_password()
 cloud_sync.ensure_cloud_data()
 user_sync.restore()  # before anything opens data/user.sqlite (cloud disks start empty)
 
