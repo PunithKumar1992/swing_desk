@@ -13,10 +13,11 @@ from swingdesk.core import cloud_sync  # noqa: E402
 cloud_sync.check_password()
 workspace = st.sidebar.radio("Workspace", ["Swing", "Intraday"], horizontal=True, key="workspace_mode")
 if workspace == "Intraday":
-    import runpy
-    from pathlib import Path
-
-    runpy.run_path(str(Path(__file__).parent / "intraday_terminal" / "app.py"), run_name="intraday_workspace")
+    intraday_nav = st.navigation(
+        [st.Page("intraday_terminal/app.py", title="Intraday Desk", url_path="intraday")],
+        position="hidden",
+    )
+    intraday_nav.run()
     st.stop()
 
 from swingdesk.core import db, user_sync  # noqa: E402
