@@ -163,29 +163,30 @@ def _ladder(sym_df: pd.DataFrame, t: int, entry: float, stop: float, R: float, p
             "mae_pct": (seg["l"].min() / entry - 1) * 100, "mfe_pct": (seg["h"].max() / entry - 1) * 100}
 
 
-def run(con: duckdb.DuckDBPyConnection, p: BTParams) -> dict:
+def run(con: duckdb.DuckDBPyConnection, p: BTParams, diagnostics: bool = True,
+        calibrate: bool = True) -> dict:
     from .scoring import gate
     from .screeners import BY_ID
 
-    # Size bucket as of the signal date (no look-ahead): rank every stock by 20-day traded value that day and give the top
-    # N1 'large', the next N2 'mid', N3 'small', the rest 'micro', with N1..N3 = today's bucket sizes. Sector stays the
-    # current mapping (industries rarely change); cap_bucket_now keeps today's label for reference.
-    nb = dict(con.execute("SELECT cap_bucket, count(*) FROM universe GROUP BY 1").fetchall())
-    n1, n2, n3 = (int(nb.get("large", 100)), int(nb.get("mid", 150)), int(nb.get("small", 250)))
+    # Historical turnover buckets use that date's available universe only. Do not
+    # derive historical cutoffs from today's index membership or cap buckets.
     sig = con.execute("""
         WITH s AS (SELECT * FROM screen_results
                    WHERE screen_id = ? AND (? IS NULL OR date >= ?) AND (? IS NULL OR date <= ?) AND score >= ?),
-        rk AS (SELECT symbol, date, row_number() OVER (PARTITION BY date ORDER BY turnover_sma20 DESC NULLS LAST) AS n
+        rk AS (SELECT symbol, date,
+                      row_number() OVER (PARTITION BY date ORDER BY turnover_sma20 DESC NULLS LAST) AS n,
+                      count(*) OVER (PARTITION BY date) AS total_n
                FROM indicators WHERE date IN (SELECT DISTINCT date FROM s))
         SELECT s.date, s.symbol, s.score, s.setup, s.pivot, s.stop, r.rs_rating, g.state AS regime,
                coalesce(u.sector, 'Unmapped') sector,
-               CASE WHEN rk.n IS NULL THEN 'micro' WHEN rk.n <= ? THEN 'large' WHEN rk.n <= ? THEN 'mid'
-                    WHEN rk.n <= ? THEN 'small' ELSE 'micro' END AS cap_bucket,
+               CASE WHEN rk.n IS NULL THEN 'micro'
+                    WHEN rk.n <= ceil(rk.total_n * 0.20) THEN 'large'
+                    WHEN rk.n <= ceil(rk.total_n * 0.40) THEN 'mid'
+                    WHEN rk.n <= ceil(rk.total_n * 0.70) THEN 'small' ELSE 'micro' END AS cap_bucket,
                coalesce(u.cap_bucket, 'micro') cap_bucket_now
         FROM s LEFT JOIN rs_daily r USING (symbol, date) LEFT JOIN regime g USING (date)
         LEFT JOIN universe u USING (symbol) LEFT JOIN rk USING (symbol, date)
-        ORDER BY s.date, s.score DESC""", [p.screen_id, p.start, p.start, p.end, p.end, p.min_score,
-                                           n1, n1 + n2, n1 + n2 + n3]).df()
+        ORDER BY s.date, s.score DESC""", [p.screen_id, p.start, p.start, p.end, p.end, p.min_score]).df()
     rng = con.execute("SELECT min(date), max(date) FROM screen_results WHERE screen_id = ?", [p.screen_id]).fetchall()[0]
     base = {"params": asdict(p), "range": [str(rng[0]), str(rng[1])], "trades": pd.DataFrame(), "stats": {},
             "equity": pd.DataFrame(), "breakdowns": {}, "calibration": {}}
@@ -232,15 +233,31 @@ def run(con: duckdb.DuckDBPyConnection, p: BTParams) -> dict:
         open_.append((t.symbol, t.exit_date))
         taken.append(t._asdict())
     T = pd.DataFrame(taken).drop(columns=["Index"], errors="ignore")
-    stats, eq = _stats(T, p.risk_per_trade_pct)
-    eq_d = daily_equity(T, by_sym, p.risk_per_trade_pct)
-    if not eq_d.empty:  # drawdown on daily marked equity: open trades that fall together show up as one deep dip
-        stats["max_drawdown_closed_pct"] = stats["max_drawdown_pct"]
-        stats["max_drawdown_pct"] = round(float((eq_d["equity"] / eq_d["equity"].cummax() - 1).min() * 100), 2)
-        eq = eq_d
-    br = {k: _group_stats(T, k) for k in ("regime", "sector", "cap_bucket", "exit_reason")}
-    # Calibrate on every simulated signal, not only those that fit max_open: the capacity filter keeps the top scores on busy days.
-    base.update(trades=T, stats=stats, equity=eq, breakdowns=br, calibration=score_calibration(C))
+    stats, eq, br, calibration = {}, pd.DataFrame(), {}, {}
+    if diagnostics:
+        stats, eq = _stats(T, p.risk_per_trade_pct)
+        eq_d = daily_equity(T, by_sym, p.risk_per_trade_pct)
+        if not eq_d.empty:  # drawdown on daily marked equity: open trades that fall together show up as one deep dip
+            stats["max_drawdown_closed_pct"] = stats["max_drawdown_pct"]
+            stats["max_drawdown_pct"] = round(float((eq_d["equity"] / eq_d["equity"].cummax() - 1).min() * 100), 2)
+            stats["portfolio_return_pct"] = round((float(eq_d["equity"].iloc[-1]) - 1) * 100, 2)
+            eq = eq_d
+        bench_name = str(config.get("benchmark", "NIFTY 500"))
+        bench = con.execute("SELECT date, close FROM index_prices WHERE index_name = ? AND date BETWEEN ? AND ? ORDER BY date",
+                            [bench_name, T["entry_date"].min(), T["exit_date"].max()]).df()
+        if len(bench) >= 2 and float(bench["close"].iloc[0]) > 0:
+            stats["benchmark_name"] = bench_name
+            stats["benchmark_return_pct"] = round((float(bench["close"].iloc[-1]) / float(bench["close"].iloc[0]) - 1) * 100, 2)
+            if stats.get("portfolio_return_pct") is not None:
+                stats["return_vs_benchmark_pp"] = round(stats["portfolio_return_pct"] - stats["benchmark_return_pct"], 2)
+        br = {k: _group_stats(T, k) for k in ("regime", "sector", "cap_bucket", "exit_reason")}
+        # Calibrate every signal only for the interactive full-report path.
+        calibration = score_calibration(C) if calibrate else {}
+    base.update(trades=T, stats=stats, equity=eq, breakdowns=br, calibration=calibration,
+                data_limitations={"point_in_time_universe": False,
+                                  "delisted_symbol_coverage": False,
+                                  "historical_sector_mapping": "current universe mapping",
+                                  "historical_size_buckets": "per-date turnover quantiles; proxy for liquidity, not market cap"})
     return base
 
 
@@ -255,28 +272,34 @@ def score_calibration(T: pd.DataFrame, bins: int = 5, min_trades: int = 50, n_bo
            "rho_trades": None, "rho_bands": None, "spread_r": None}
     if T.empty or "score" not in T or "r_multiple" not in T:
         return out
-    D = T[["score", "r_multiple"]].dropna()
+    cal_cols = ["score", "r_multiple"] + (["symbol"] if "symbol" in T else [])
+    D = T[cal_cols].dropna(subset=["score", "r_multiple"])
     out["n"] = int(len(D))
     if len(D) < min_trades or D["score"].nunique() < bins:
         return out
     # Rank first so tied scores still split into equal-count bands; band 1 = lowest scores.
     D = D.assign(band=pd.qcut(D["score"].rank(method="first"), bins, labels=False) + 1)
-    rng = np.random.default_rng(0)
     rows = []
     for b, g in D.groupby("band"):
         r = g["r_multiple"].to_numpy(float)
-        boot = rng.choice(r, size=(n_boot, len(r)), replace=True).mean(axis=1)
+        group = g["symbol"].astype(str).to_numpy() if "symbol" in g else np.arange(len(g)).astype(str)
+        tmp = pd.DataFrame({"symbol": group, "r_multiple": r})
+        _, _, boot = expectancy_ci(tmp, n_boot=n_boot, seed=0)
+        ci_lo = round(float(np.percentile(boot, 5)), 3) if boot is not None else None
+        ci_hi = round(float(np.percentile(boot, 95)), 3) if boot is not None else None
         rows.append({"band": int(b), "score_lo": round(g["score"].min(), 1), "score_hi": round(g["score"].max(), 1),
                      "trades": len(r), "win_rate": round((r > 0).mean() * 100, 1), "expectancy_r": round(r.mean(), 3),
-                     "ci_lo": round(float(np.percentile(boot, 5)), 3), "ci_hi": round(float(np.percentile(boot, 95)), 3),
+                     "ci_lo": ci_lo, "ci_hi": ci_hi,
                      "total_r": round(r.sum(), 2)})
     tab = pd.DataFrame(rows)
-    rho_t = D["score"].rank().corr(D["r_multiple"].rank())
+    independent = (D.groupby("symbol", as_index=False).agg(score=("score", "mean"), r_multiple=("r_multiple", "mean"))
+                   if "symbol" in D else D)
+    rho_t = independent["score"].rank().corr(independent["r_multiple"].rank())
     rho_b = tab["band"].corr(tab["expectancy_r"].rank())
     spread = tab["expectancy_r"].iloc[-1] - tab["expectancy_r"].iloc[0]
     # Large-sample test of Spearman rho = 0 (one-sided ~95%): |rho| * sqrt(n - 1) > 1.645.
     # Repeat signals on the same stock are not independent, so treat this as a floor, not proof.
-    rho_crit = 1.645 / np.sqrt(len(D) - 1)
+    rho_crit = 1.645 / np.sqrt(max(len(independent) - 1, 1))
     if rho_b >= 0.7 and spread > 0 and rho_t > rho_crit:
         verdict = "PREDICTIVE"
     elif rho_b <= -0.7 and spread < 0 and rho_t < -rho_crit:
@@ -288,6 +311,7 @@ def score_calibration(T: pd.DataFrame, bins: int = 5, min_trades: int = 50, n_bo
         return None if pd.isna(v) else round(float(v), 3)
 
     out.update(verdict=verdict, table=tab, rho_trades=num(rho_t), rho_bands=num(rho_b), spread_r=num(spread),
+               independent_symbols=int(independent.shape[0]),
                rho_crit=round(float(rho_crit), 3))
     return out
 
@@ -322,12 +346,65 @@ def _stats(T: pd.DataFrame, risk_pct: float) -> tuple[dict, pd.DataFrame]:
     dd = (eq / eq.cummax() - 1).min() * 100
     days = max((pd.Timestamp(T["exit_date"].max()) - pd.Timestamp(T["entry_date"].min())).days, 1)
     cagr = (eq.iloc[-1] ** (365 / days) - 1) * 100 if len(eq) else 0
+    ci_lo, ci_hi, _ = expectancy_ci(T, n_boot=1000, seed=13)
+    ordered_r = T.sort_values("entry_date")["r_multiple"].to_numpy(float)
+    longest_loss_streak = streak = 0
+    for value in ordered_r:
+        streak = streak + 1 if value <= 0 else 0
+        longest_loss_streak = max(longest_loss_streak, streak)
     stats = {"trades": int(len(r)), "win_rate": round(len(wins) / len(r) * 100, 1) if len(r) else 0,
              "avg_win_r": round(wins.mean(), 2) if len(wins) else 0, "avg_loss_r": round(losses.mean(), 2) if len(losses) else 0,
              "expectancy_r": round(r.mean(), 3), "profit_factor": round(wins.sum() / -losses.sum(), 2) if losses.sum() < 0 else None,
+             "expectancy_ci90_cluster_lo": ci_lo, "expectancy_ci90_cluster_hi": ci_hi,
+             "max_consecutive_losses": int(longest_loss_streak),
              "max_drawdown_pct": round(dd, 2), "cagr_pct": round(cagr, 2), "avg_bars": round(T["bars"].mean(), 1),
              "total_r": round(r.sum(), 2)}
     return stats, pd.DataFrame({"date": T["exit_date"].to_numpy(), "equity": eq.to_numpy()})
+
+
+def holdout_test(con: duckdb.DuckDBPyConnection, p: BTParams, fraction: float = 0.20) -> dict:
+    """Evaluate the fixed requested settings on the latest chronological slice only."""
+    lo, hi = con.execute("SELECT min(date), max(date) FROM screen_results WHERE screen_id = ?", [p.screen_id]).fetchone()
+    if lo is None or hi is None or pd.Timestamp(hi) <= pd.Timestamp(lo):
+        return {"status": "INSUFFICIENT", "reason": "Not enough stored date history for a chronological holdout."}
+    cut = pd.Timestamp(lo) + (pd.Timestamp(hi) - pd.Timestamp(lo)) * (1 - float(fraction))
+    holdout_start = cut.date()
+    hp = BTParams(**{**asdict(p), "start": holdout_start, "end": hi})
+    result = run(con, hp)
+    stats = result.get("stats", {})
+    n = int(stats.get("trades", 0))
+    lo_ci = stats.get("expectancy_ci90_cluster_lo")
+    status = "ROBUST" if n >= 20 and stats.get("expectancy_r", 0) > 0 and lo_ci is not None and lo_ci > 0 else (
+        "NOT ROBUST" if n >= 20 and stats.get("expectancy_ci90_cluster_hi") is not None
+        and stats["expectancy_ci90_cluster_hi"] < 0 else "INSUFFICIENT")
+    return {"status": status, "start": str(holdout_start), "end": str(hi), "stats": stats,
+            "data_limitations": result.get("data_limitations", {})}
+
+
+def expectancy_ci(T: pd.DataFrame, n_boot: int = 1000, seed: int = 13) -> tuple[float | None, float | None, np.ndarray | None]:
+    """90% bootstrap interval resampling whole symbols, preserving repeated trades per symbol."""
+    if T is None or T.empty or "r_multiple" not in T:
+        return None, None, None
+    cols = ["r_multiple"] + (["symbol"] if "symbol" in T else [])
+    D = T[cols].dropna(subset=["r_multiple"])
+    if len(D) < 5:
+        return None, None, None
+    if "symbol" not in D:
+        values = D["r_multiple"].to_numpy(float)
+        clusters = [np.asarray([v]) for v in values]
+    else:
+        clusters = [g["r_multiple"].to_numpy(float) for _, g in D.groupby("symbol", sort=False)]
+    if len(clusters) < 5:
+        return None, None, None
+    rng = np.random.default_rng(seed)
+    boot = np.empty(int(n_boot), dtype=float)
+    n = len(clusters)
+    for i in range(int(n_boot)):
+        picks = rng.integers(0, n, size=n)
+        sample = np.concatenate([clusters[j] for j in picks])
+        boot[i] = sample.mean()
+    lo, hi = np.percentile(boot, [5, 95])
+    return round(float(lo), 3), round(float(hi), 3), boot
 
 
 def _group_stats(T: pd.DataFrame, col: str) -> pd.DataFrame:
@@ -385,17 +462,18 @@ WF_GRID = [  # (label, BTParams overrides): the exit / entry choices a user can 
 
 
 def walk_forward_screen(con: duckdb.DuckDBPyConnection, screen_id: str, train_m: int = 6, test_m: int = 2,
-                        min_train: int = 10, base: BTParams | None = None) -> dict:
+                        min_train: int = 10, base: BTParams | None = None,
+                        grid: list[tuple[str, dict]] | None = None) -> dict:
     """Out-of-sample test of the exit/entry choice for one screener. Every grid setting is simulated once on all signals
-    (no position limit). For each rolling window the setting with the best training expectancy is picked and judged on
-    the following test window only. ROBUST when out-of-sample expectancy > 0 and >= 60% of test windows are positive."""
+    using the configured position limit. For each rolling window the setting with the best training expectancy is picked and judged on
+    the following test window only. ROBUST requires positive clustered OOS expectancy and >= 60% positive test windows."""
     base = base or BTParams(screen_id=screen_id)
     runs = {}
-    for label, kw in WF_GRID:
-        prm = BTParams(**{**asdict(base), **kw, "screen_id": screen_id, "max_open": 10**6, "min_score": 0.0, "start": None, "end": None})
-        T = run(con, prm)["trades"]
+    for label, kw in (grid or WF_GRID):
+        prm = BTParams(**{**asdict(base), **kw, "screen_id": screen_id, "min_score": 0.0, "start": None, "end": None})
+        T = run(con, prm, diagnostics=False)["trades"]
         if not T.empty:
-            runs[label] = T.assign(entry_date=pd.to_datetime(T["entry_date"]))[["entry_date", "r_multiple"]]
+            runs[label] = T.assign(entry_date=pd.to_datetime(T["entry_date"]))[["entry_date", "symbol", "r_multiple"]]
     if not runs:
         return {"verdict": "INSUFFICIENT", "windows": pd.DataFrame(), "grid": pd.DataFrame(), "reason": "no signals"}
     start = min(T["entry_date"].min() for T in runs.values())
@@ -416,26 +494,28 @@ def walk_forward_screen(con: duckdb.DuckDBPyConnection, screen_id: str, train_m:
                          "train_trades": n_tr, "train_exp_r": round(best_e, 3), "test_trades": 0, "test_exp_r": None})
         elif best is not None:
             T = runs[best]
-            te = T[(T["entry_date"] >= tr_end) & (T["entry_date"] < te_end)]["r_multiple"]
-            oos.append(te)
+            te = T[(T["entry_date"] >= tr_end) & (T["entry_date"] < te_end)]
+            oos.append(te[["symbol", "r_multiple"]])
             rows.append({"train": f"{w0:%b %Y} → {tr_end - pd.Timedelta(days=1):%b %Y}",
                          "test": f"{tr_end:%b %Y} → {te_end - pd.Timedelta(days=1):%b %Y}", "picked": best, "train_trades": n_tr,
-                         "train_exp_r": round(best_e, 3), "test_trades": len(te), "test_exp_r": round(te.mean(), 3) if len(te) else None})
+                         "train_exp_r": round(best_e, 3), "test_trades": len(te), "test_exp_r": round(te["r_multiple"].mean(), 3) if len(te) else None})
         w0 = w0 + pd.DateOffset(months=test_m)
     W = pd.DataFrame(rows)
     grid = pd.DataFrame([{"setting": k, "trades": len(T), "expectancy_r": round(T["r_multiple"].mean(), 3),
                           "win_rate": round((T["r_multiple"] > 0).mean() * 100, 1)} for k, T in runs.items()])
-    allo = pd.concat(oos) if oos else pd.Series(dtype=float)
+    allo = pd.concat(oos, ignore_index=True) if oos else pd.DataFrame(columns=["symbol", "r_multiple"])
     traded = W[W["test_trades"] > 0] if not W.empty else W
+    ci_lo, ci_hi, _ = expectancy_ci(allo, n_boot=1000, seed=23)
     if len(W) < 3:
         verdict = "INSUFFICIENT"
-    elif len(allo) < 20:
+    elif len(allo) < 20 or ci_lo is None:
         verdict = "NOT ROBUST" if len(traded) < len(W) / 2 else "INSUFFICIENT"  # mostly 'stay out' = no edge found
     else:
         pos = (traded["test_exp_r"].fillna(-1) > 0).mean()
-        verdict = "ROBUST" if allo.mean() > 0 and pos >= 0.6 else "NOT ROBUST"
+        verdict = "ROBUST" if allo["r_multiple"].mean() > 0 and ci_lo > 0 and pos >= 0.6 else "NOT ROBUST"
     return {"verdict": verdict, "windows": W, "grid": grid, "oos_trades": int(len(allo)),
-            "oos_exp_r": round(float(allo.mean()), 3) if len(allo) else None,
+            "oos_exp_r": round(float(allo["r_multiple"].mean()), 3) if len(allo) else None,
+            "oos_ci90_cluster_lo": ci_lo, "oos_ci90_cluster_hi": ci_hi,
             "pos_windows": round(float((traded["test_exp_r"].fillna(-1) > 0).mean() * 100), 0) if len(traded) else None,
             "stay_out": int((W["test_trades"] == 0).sum()) if len(W) else 0,
             "train_m": train_m, "test_m": test_m}

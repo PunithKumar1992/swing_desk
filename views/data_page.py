@@ -205,6 +205,17 @@ def render() -> None:
         uni = data.q("SELECT count(*) n, count(*) FILTER (WHERE sector = 'Unmapped') unm, max(updated_at) upd FROM universe").iloc[0]
         ui.html_block(f"<div class='mut' style='font-size:11.5px;margin-top:6px'>universe {int(uni['n'])} symbols · "
                       f"{int(uni['unm'])} unmapped sector · refreshed {uni['upd']}</div>")
+        cov = data.q("""
+            SELECT count(*) AS symbols,
+                   count(*) FILTER (WHERE updated_on >= current_date - INTERVAL 45 DAY AND updated_on <= current_date) AS recent_snapshots,
+                   count(*) FILTER (WHERE total_debt IS NOT NULL OR debt_to_equity IS NOT NULL) AS debt_coverage,
+                   count(*) FILTER (WHERE current_ratio IS NOT NULL) AS liquidity_coverage,
+                   count(*) FILTER (WHERE updated_on IS NULL) AS undated
+            FROM fundamentals
+        """).iloc[0]
+        ui.html_block(f"<div class='mut' style='font-size:11.5px;margin-top:7px'>Fundamentals: {int(cov['recent_snapshots'])}/{int(cov['symbols'])} snapshots dated within 45 days · "
+                      f"debt {int(cov['debt_coverage'])} · current ratio {int(cov['liquidity_coverage'])} · {int(cov['undated'])} undated. "
+                      "Snapshot date is retrieval/import date, not necessarily the financial filing date.</div>")
     if cloud_sync.is_cloud():
         with c2:
             _cloud_update_panel()
