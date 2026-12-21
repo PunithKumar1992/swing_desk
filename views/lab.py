@@ -7,7 +7,7 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 
-from swingdesk.core import db
+from swingdesk.core import config, db
 from swingdesk.engines import backtest, metrics
 from swingdesk.engines.screeners import BY_ID, SCREENS
 from ui import charts, components as ui, data
@@ -122,6 +122,7 @@ def _backtest() -> None:
                                           "position sized from your capital and risk. Enter a % to use a flat round-trip cost instead.")
             gate = c[5].toggle("Regime gate", True)
             go = st.form_submit_button("RUN BACKTEST", type="primary")
+        st.caption(f"Execution model: skip next-session entries that gap more than {float(config.get('backtest.max_entry_gap_pct', 1.0)):g}% above the planned level; apply configured cap-bucket slippage and statutory charges. Daily OHLC bars cannot reveal actual bid/ask spreads or the order within a candle.")
         if go:
             p = backtest.BTParams(screen_id=sid, start=start, end=end, entry=entry, trail="ema21" if trail == "ladder" else trail,
                                   exit_mode="ladder" if trail == "ladder" else "v1", time_stop=int(tstop), r_target=float(rt),
@@ -145,8 +146,9 @@ def _backtest() -> None:
         if s.get("benchmark_return_pct") is not None:
             ui.html_block(f"<div class='mut'>Daily marked strategy return {ui.fmt(s.get('portfolio_return_pct'), 2, pct=True)} vs "
                           f"{ui.esc(s.get('benchmark_name'))} {ui.fmt(s.get('benchmark_return_pct'), 2, pct=True)} · "
-                          f"difference {ui.fmt(s.get('return_vs_benchmark_pp'), 2, sign=True)} percentage points. "
-                          "This is a simple same-period benchmark comparison, not risk-adjusted alpha.</div>")
+                          f"difference {ui.fmt(s.get('return_vs_benchmark_pp'), 2, sign=True)} percentage points · "
+                          f"daily Sharpe {ui.fmt(s.get('daily_sharpe'), 2)} vs benchmark {ui.fmt(s.get('benchmark_daily_sharpe'), 2)} · "
+                          f"Sortino {ui.fmt(s.get('daily_sortino'), 2)}. Ratios use zero risk-free rate and are historical estimates, not forecasts.</div>")
         if st.button("RUN LATEST 20% CHRONOLOGICAL HOLDOUT", key="bt_holdout", icon=":material/verified:",
                      help="Evaluates your current fixed backtest settings on the latest fifth of stored signal dates."):
             hp = st.session_state.get("bt_params")

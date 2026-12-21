@@ -256,6 +256,7 @@ risk:
 
 backtest:
   slippage_pct: {large: 0.1, mid: 0.2, small: 0.3, micro: 0.6}
+  max_entry_gap_pct: 1.0       # skip historical entries that gap more than this above the planned trigger/close
   time_stop_days: 15
   r_target: 3
   max_open: 10
