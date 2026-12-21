@@ -96,9 +96,9 @@ def _setup_history(_stamp: float) -> dict:
         for sid, (_, entry) in SETUPS.items():
             try:
                 res = backtest.run(con, backtest.BTParams(screen_id=sid, entry=entry, trail="ema21", time_stop=15, r_target=3,
-                                                          max_open=10, regime_gate=True))
+                                                          max_open=10, regime_gate=True), calibrate=False)
                 stt = res.get("stats") or {}
-                ci_lo, ci_hi = _expectancy_ci(res.get("trades"))
+                ci_lo, ci_hi = stt.get("expectancy_ci90_cluster_lo"), stt.get("expectancy_ci90_cluster_hi")
                 out[sid] = {"trades": stt.get("trades", 0), "win": stt.get("win_rate"), "exp": stt.get("expectancy_r"),
                             "pf": stt.get("profit_factor"), "ci_lo": ci_lo, "ci_hi": ci_hi, "range": res.get("range")}
             except Exception:  # noqa: BLE001 - history is a nice-to-have
@@ -112,11 +112,11 @@ def _setup_history(_stamp: float) -> dict:
                 start = (pd.Timestamp(last) - pd.DateOffset(years=1)).date()
                 kw = dict(screen_id=sid, entry=entry, trail="ema10", time_stop=25, r_target=0, max_open=10, regime_gate=True,
                           extra={"stop_atr_buf": float(config.get("screens.s14_stop_atr_buf", 0.5))})
-                recent = backtest.run(con, backtest.BTParams(start=start, **kw))
-                full = backtest.run(con, backtest.BTParams(**kw))
+                recent = backtest.run(con, backtest.BTParams(start=start, **kw), calibrate=False)
+                full = backtest.run(con, backtest.BTParams(**kw), calibrate=False)
                 a, b = recent.get("stats") or {}, full.get("stats") or {}
-                ci_lo, ci_hi = _expectancy_ci(recent.get("trades"))
-                blo, bhi = _expectancy_ci(full.get("trades"))
+                ci_lo, ci_hi = a.get("expectancy_ci90_cluster_lo"), a.get("expectancy_ci90_cluster_hi")
+                blo, bhi = b.get("expectancy_ci90_cluster_lo"), b.get("expectancy_ci90_cluster_hi")
                 out[sid] = {"trades": a.get("trades", 0), "win": a.get("win_rate"), "exp": a.get("expectancy_r"),
                             "pf": a.get("profit_factor"), "ci_lo": ci_lo, "ci_hi": ci_hi,
                             "range": [str(start), str(pd.Timestamp(last).date())],
@@ -125,22 +125,6 @@ def _setup_history(_stamp: float) -> dict:
             except Exception:  # noqa: BLE001
                 out[sid] = {"trades": 0}
     return out
-
-
-def _expectancy_ci(trades: pd.DataFrame | None) -> tuple[float | None, float | None]:
-    """Deterministic 90% bootstrap interval for net R expectancy in the backtest sample."""
-    if trades is None or trades.empty or "r_multiple" not in trades:
-        return None, None
-    values = pd.to_numeric(trades["r_multiple"], errors="coerce").dropna().to_numpy(float)
-    if len(values) < 5:
-        return None, None
-    rng = np.random.default_rng(17)
-    means = np.empty(2000, dtype=float)
-    for start in range(0, len(means), 100):
-        stop = min(start + 100, len(means))
-        means[start:stop] = rng.choice(values, size=(stop - start, len(values)), replace=True).mean(axis=1)
-    lo, hi = np.percentile(means, [5, 95])
-    return round(float(lo), 3), round(float(hi), 3)
 
 
 _SKIP_BUCKETS = ("results soon", "trap / low quality", "not Stage 2", "lagging sector", "over-extended",
@@ -314,10 +298,10 @@ def _build_pullback(day, capital: float, risk_pct: float, mult: float) -> tuple[
     return out, skipped
 
 
-def assess(ideas: pd.DataFrame, hist: dict, state: str) -> pd.DataFrame:
+def assess(ideas: pd.DataFrame, hist: dict, state: str, validation: dict | None = None) -> pd.DataFrame:
     """Add an honest, rule-based verdict to each idea. Shared by Trade Ideas and the AI debate.
 
-    TRADE      at least 100 trades, positive expectancy with a positive 90% bootstrap lower bound, and market allows buying.
+    TRADE      historical edge and robust walk-forward validation, and market allows buying.
     PAPER      no proven edge for this setup: paper-trade it, or use at most a quarter of normal size.
     NO TRADE   market regime RED, or a 90% bootstrap upper bound below zero with at least 100 trades.
     A TRADE idea that has not triggered yet is shown as WAIT-TRIGGER by the card.
@@ -330,7 +314,10 @@ def assess(ideas: pd.DataFrame, hist: dict, state: str) -> pd.DataFrame:
         h = hist.get(r.screen_id) or {}
         n, exp = int(h.get("trades") or 0), h.get("exp")
         ci_lo, ci_hi = h.get("ci_lo"), h.get("ci_hi")
-        proven = n >= MIN_PROVEN_TRADES and exp is not None and exp > 0 and ci_lo is not None and ci_lo > 0
+        wf = (validation or {}).get(r.screen_id) or {}
+        wf_ok = wf.get("verdict") == "ROBUST"
+        proven = (n >= MIN_PROVEN_TRADES and exp is not None and exp > 0 and ci_lo is not None and ci_lo > 0
+                  and wf_ok)
         if state == "RED":
             v, t, s = "NO TRADE", "Market regime is RED: the rules do not allow new buys.", 0.0
         elif proven:
@@ -340,6 +327,10 @@ def assess(ideas: pd.DataFrame, hist: dict, state: str) -> pd.DataFrame:
         else:
             if n < MIN_PROVEN_TRADES:
                 why = f"Only {n} backtest trades; at least {MIN_PROVEN_TRADES} are required."
+            elif not wf:
+                why = "Walk-forward validation has not been run for this setup."
+            elif not wf_ok:
+                why = f"Walk-forward validation is {wf.get('verdict', 'INSUFFICIENT')} (OOS {wf.get('oos_trades', 0)} trades; {wf.get('oos_exp_r') if wf.get('oos_exp_r') is not None else 'n/a'}R expectancy)."
             elif ci_lo is None or ci_hi is None or ci_lo <= 0:
                 why = f"The 90% bootstrap interval ({ci_lo if ci_lo is not None else 'n/a'} to {ci_hi if ci_hi is not None else 'n/a'}R) does not confirm positive expectancy."
             else:
@@ -352,10 +343,33 @@ def assess(ideas: pd.DataFrame, hist: dict, state: str) -> pd.DataFrame:
     return out
 
 
-def rank_score(ideas: pd.DataFrame, hist: dict) -> pd.Series:
-    """One ranking for the whole app: screen score, plus/minus the setup's proven expectancy, plus triggered-today."""
-    exp = ideas["screen_id"].map(lambda s: (hist.get(s) or {}).get("exp") or 0).astype(float).clip(-0.5, 0.5)
+def rank_score(ideas: pd.DataFrame, hist: dict, validation: dict | None = None) -> pd.Series:
+    """Ordering aid: screen score, clipped OOS edge where validated, and trigger state."""
+    validation = validation or {}
+    def edge(s: str) -> float:
+        wf = validation.get(s) or {}
+        value = (wf.get("oos_exp_r") if wf.get("verdict") == "ROBUST" else 0) if wf else (hist.get(s) or {}).get("exp")
+        return float(value or 0)
+    exp = ideas["screen_id"].map(edge).astype(float).clip(-0.5, 0.5)
     return ideas["score"] + exp * 20 + ideas["ready"].astype(int) * 3
+
+
+def _walk_forward_validation() -> dict:
+    """Run explicit rolling out-of-sample validation for the supported idea setups."""
+    output = {}
+    with db.market(read_only=True) as con:
+        for sid, (_, entry) in {**SETUPS, **PULLBACK_SETUPS}.items():
+            kw = {"screen_id": sid, "entry": entry, "trail": "ema21", "time_stop": 15, "r_target": 3,
+                  "max_open": 10, "regime_gate": True}
+            if sid == "S14":
+                kw.update(trail="ema10", time_stop=25, r_target=0,
+                          extra={"stop_atr_buf": float(config.get("screens.s14_stop_atr_buf", 0.5))})
+                grid = [("Buy-stop · EMA10 · 25d", {}), ("Buy-stop · EMA21 · 30d", {"trail": "ema21", "time_stop": 30}),
+                        ("Buy-stop · no trail · 25d", {"trail": "none", "time_stop": 25})]
+            else:
+                grid = None
+            output[sid] = backtest.walk_forward_screen(con, sid, 6, 2, base=backtest.BTParams(**kw), grid=grid)
+    return output
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -422,11 +436,14 @@ def _portfolio_fit(capital: float) -> dict:
     tr = data.uq("SELECT symbol, entry, stop, qty, sector FROM trades WHERE exit_date IS NULL OR exit_date = ''")
     if tr.empty:
         return {"sec_counts": {}, "heat_pct": 0.0, "max_sec": int(config.get("risk.max_per_sector", 3)),
-                "heat_lim": float(config.get("risk.heat_limit_pct", 6.0))}
+                "heat_lim": float(config.get("risk.heat_limit_pct", 6.0)), "heat_rupees": 0.0,
+                "capital": capital, "open_symbols": set()}
     tr["risk"] = (tr["entry"] - tr["stop"]).clip(lower=0) * tr["qty"]
-    heat_pct = float(tr["risk"].sum()) / capital * 100 if capital > 0 else 0.0
+    heat_rupees = float(tr["risk"].sum())
+    heat_pct = heat_rupees / capital * 100 if capital > 0 else 0.0
     return {"sec_counts": tr.groupby("sector")["symbol"].count().to_dict(), "heat_pct": heat_pct,
-            "max_sec": int(config.get("risk.max_per_sector", 3)), "heat_lim": float(config.get("risk.heat_limit_pct", 6.0))}
+            "max_sec": int(config.get("risk.max_per_sector", 3)), "heat_lim": float(config.get("risk.heat_limit_pct", 6.0)),
+            "heat_rupees": heat_rupees, "capital": capital, "open_symbols": set(tr["symbol"].astype(str).str.upper())}
 
 
 def _card(n: int, i: dict, hist: dict, mult: float, symbols: list[str], port: dict | None = None) -> None:
@@ -508,11 +525,17 @@ def _card(n: int, i: dict, hist: dict, mult: float, symbols: list[str], port: di
             if port:
                 sc = port["sec_counts"].get(i.get("sector"), 0)
                 sec_ok = sc < port["max_sec"]
-                heat_ok = port["heat_pct"] < port["heat_lim"]
-                fit_col = C["green"] if (sec_ok and heat_ok) else C["red"]
-                ui.html_block(f"<div style='font-size:12px;margin-top:6px;color:{fit_col}'>Portfolio fit: "
+                add_risk = max(float(i["entry"]) - float(i["stop"]), 0) * max(float(i["qty"]), 0)
+                projected_heat = (port["heat_rupees"] + add_risk) / port["capital"] * 100 if port["capital"] > 0 else 0
+                heat_ok = projected_heat <= port["heat_lim"]
+                duplicate = str(i["symbol"]).upper() in port["open_symbols"]
+                fit_ok = sec_ok and heat_ok and not duplicate
+                fit_col = C["green"] if fit_ok else C["red"]
+                fit_reason = "within limits" if fit_ok else ("already open" if duplicate else "sector or heat limit exceeded")
+                ui.html_block(f"<div style='font-size:12px;margin-top:6px;color:{fit_col}'>Portfolio fit: {fit_reason} · "
                               f"{ui.esc(i.get('sector') or 'Unknown')} {sc}/{port['max_sec']} open · "
-                              f"portfolio heat {port['heat_pct']:.1f}% / {port['heat_lim']:.0f}%</div>")
+                              f"heat after this plan {projected_heat:.1f}% / {port['heat_lim']:.0f}% "
+                              f"(current {port['heat_pct']:.1f}%, plan risk ₹{add_risk:,.0f})</div>")
             st.button("Paper trade this plan (practice, no money)", key=f"ipt_{kp}_{i['symbol']}", on_click=_add_paper, args=(i,),
                       width="stretch", icon=":material/edit_note:", type="primary" if i["verdict"] == "PAPER" else "secondary",
                       help="The app saves this plan and checks it against each new day's prices. "
@@ -540,6 +563,23 @@ def render() -> None:
     if not dates:
         ui.empty("Run the update from Data & Settings first.", "No screener results yet")
         return
+    # A pipeline run can compute screens from the previous session when today's
+    # bhavcopy has not arrived. Do not present those screens as today's ideas.
+    stale_update = data.q("""
+        WITH latest AS (
+            SELECT run_id FROM run_log
+            WHERE run_id LIKE 'update-%'
+            ORDER BY run_time DESC LIMIT 1
+        )
+        SELECT l.message FROM run_log l JOIN latest USING (run_id)
+        WHERE l.step = 'target' AND l.status = 'WARN'
+        LIMIT 1
+    """)
+    if not stale_update.empty:
+        ui.html_block("<div class='sd-warn'><b>Trade ideas paused:</b> the latest scheduled update did not load the expected market session. "
+                      "Refresh after the exchange data is available; the stored results may be from an earlier session.</div>")
+        st.caption(str(stale_update.iloc[0]["message"]))
+        return
     day = dates[0]
     rg = data.regime_row(day)
     state = rg["state"] if rg is not None else "GREEN"
@@ -559,7 +599,7 @@ def render() -> None:
 1. **Buy** — for a *READY* idea, buy in the next session close to the buy price. Don't buy above the *do not pay above* price (1% over the buy price) — don't chase.
    For a *WAIT* idea, place a **buy-stop / SL-limit order** at the buy price, so you only get in if the stock proves its strength.
 2. **Immediately place the stop loss** order at the stop price. This is the most important step: it limits the loss to the amount shown.
-3. **Verdict:** *TRADE* requires at least 100 historical backtest trades and a positive 90% bootstrap interval for average R. *PAPER* means the evidence is mixed or limited; practise first. *NO TRADE* means the market gate blocks buys or the evidence supports a negative edge.
+3. **Verdict:** *TRADE* requires at least 100 historical backtest trades, a positive symbol-cluster 90% interval, and robust rolling walk-forward results. Run walk-forward validation above. *PAPER* means evidence is mixed, limited, or not validated; practise first. *NO TRADE* means the market gate blocks buys or the evidence supports a negative edge.
 4. **Target 1:** sell half. Then move the stop on the rest up to your buy price — the trade can no longer lose money.
 5. **Target 2:** sell the rest. If price instead closes below the 21-day average (orange line), exit the rest.
 6. If nothing happens for ~3 weeks, exit and use the money elsewhere.
@@ -588,15 +628,25 @@ def render() -> None:
         ui.html_block(f"<div class='mut' style='font-size:12.5px'>Max loss per trade = ₹{capital * risk_pct / 100:,.0f} × market factor {mult:g} "
                       f"= <b style='color:var(--text)'>₹{capital * risk_pct / 100 * mult:,.0f}</b></div>")
 
+    wf_stamp = data.stamp()
+    saved_wf = st.session_state.get("ideas_walk_forward") or {}
+    validation = saved_wf.get("results", {}) if saved_wf.get("stamp") == wf_stamp else {}
+    if st.button("RUN WALK-FORWARD VALIDATION", key="ideas_run_wf", icon=":material/monitoring:",
+                 help="Trains on six months and tests the next two months, rolling forward across stored history."):
+        with st.spinner("Testing each setup on unseen forward windows…"):
+            validation = _walk_forward_validation()
+        st.session_state["ideas_walk_forward"] = {"stamp": wf_stamp, "results": validation}
+    st.caption("TRADE verdicts require positive historical evidence plus a robust walk-forward result. Until validation is run for the current data snapshot, setups remain PAPER. Ranking is a sorting aid, not a profit probability.")
+
     pb_tab, bo_tab = st.tabs(["Pullback · confirmed retest", "Breakout"])
     with pb_tab:
-        _render_list("pullback", day, state, mult, col, capital, risk_pct, max_n, only_ready)
+        _render_list("pullback", day, state, mult, col, capital, risk_pct, max_n, only_ready, validation)
     with bo_tab:
-        _render_list("breakout", day, state, mult, col, capital, risk_pct, max_n, only_ready)
+        _render_list("breakout", day, state, mult, col, capital, risk_pct, max_n, only_ready, validation)
 
 
 def _render_list(kind: str, day, state: str, mult: float, col: str, capital: float, risk_pct: float,
-                 max_n: int, only_ready: bool) -> None:
+                 max_n: int, only_ready: bool, validation: dict | None = None) -> None:
     pb = kind == "pullback"
     if pb:
         st.caption("Only stocks that broke out, pulled back to the breakout zone and printed a bullish reversal candle there. "
@@ -604,8 +654,8 @@ def _render_list(kind: str, day, state: str, mult: float, col: str, capital: flo
     ideas, skipped, blocked = (_build_pullback_with_gate if pb else _build_breakout_with_gate)(day, capital, risk_pct, mult)
     hist = _setup_history(data.stamp())
     if not ideas.empty:
-        ideas = assess(ideas, hist, state)
-        ideas["rank_score"] = rank_score(ideas, hist)
+        ideas = assess(ideas, hist, state, validation)
+        ideas["rank_score"] = rank_score(ideas, hist, validation)
         ideas = ideas.sort_values("rank_score", ascending=False)
         if only_ready and not pb:
             ideas = ideas[ideas["ready"]]
@@ -667,7 +717,7 @@ def _render_list(kind: str, day, state: str, mult: float, col: str, capital: flo
                  "No confirmed pullbacks today" if pb else "No trade ideas today")
         return
     with ui.panel("Summary", "", key=f"ideas_summary_{kind}", sub="Best first. Click 'Open full chart' on a card for the detailed workspace."):
-        tbl = shown[["symbol", "setup_name", "ready", "close", "entry", "stop", "t1", "t2", "risk_pct", "qty", "score"]].copy()
+        tbl = shown[["symbol", "setup_name", "ready", "verdict", "close", "entry", "stop", "t1", "t2", "risk_pct", "qty", "score", "rank_score"]].copy()
         tbl["ready"] = tbl["ready"].map({True: "CONFIRMED" if pb else "READY", False: "WAIT"})
         ui.table(tbl.rename(columns={"setup_name": "setup", "ready": "status", "close": "last price", "entry": "buy at",
                                      "stop": "stop loss", "t1": "target 1", "t2": "target 2", "risk_pct": "risk %", "qty": "shares"}),
@@ -675,7 +725,8 @@ def _render_list(kind: str, day, state: str, mult: float, col: str, capital: flo
                        "symbol": lambda v, r: f"<b style='font-family:var(--sans)'>{ui.esc(v)}</b>",
                        "risk %": lambda v, r: f"{v:.1f}%", "score": lambda v, r: f"{v:.0f}",
                        **{k: (lambda v, r: f"₹{v:,.2f}") for k in ("last price", "buy at", "stop loss", "target 1", "target 2")}},
-                 numeric={"last price", "buy at", "stop loss", "target 1", "target 2", "risk %", "shares", "score"})
+                 numeric={"last price", "buy at", "stop loss", "target 1", "target 2", "risk %", "shares", "score", "rank_score"})
+        st.caption("Rank score = screener score + clipped expectancy weighting (walk-forward expectancy when robust; zero edge bonus after a failed validation, historical expectancy before validation) + 3 points if triggered. It is not calibrated as a probability of profit.")
         st.download_button("Download plan (CSV)", shown.drop(columns=["reason", "trend"]).to_csv(index=False),
                            f"trade_ideas_{pd.Timestamp(day):%Y%m%d}.csv", "text/csv", icon=":material/download:", key=f"ideas_csv_{kind}")
     symbols = shown["symbol"].tolist()

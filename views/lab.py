@@ -21,12 +21,15 @@ def _stats_tiles(s: dict) -> None:
                 C["green"] if (s.get("win_rate") or 0) >= 45 else C["yellow"]),
         ui.tile("Expectancy", f"{ui.fmt(s.get('expectancy_r'), 3)}R", f"total {ui.fmt(s.get('total_r'), 1)}R",
                 C["green"] if (s.get("expectancy_r") or 0) > 0 else C["red"]),
+        ui.tile("90% expectancy interval", f"{ui.fmt(s.get('expectancy_ci90_cluster_lo'), 2)} to {ui.fmt(s.get('expectancy_ci90_cluster_hi'), 2)}R",
+                "bootstrap resamples whole symbols"),
         ui.tile("Profit factor", ui.fmt(s.get("profit_factor"), 2), "gross win / gross loss"),
         ui.tile("Max drawdown", ui.fmt(s.get("max_drawdown_pct"), 1, pct=True),
                 f"daily marked · closed trades only {ui.fmt(s.get('max_drawdown_closed_pct'), 1, pct=True)}" if s.get("max_drawdown_closed_pct") is not None
                 else "on R-based equity", C["red"]),
-        ui.tile("CAGR", ui.fmt(s.get("cagr_pct"), 1, pct=True), "compounded risk per trade", C["yellow"]),
-    ], cols=6)
+        ui.tile("Trade-sequence CAGR", ui.fmt(s.get("cagr_pct"), 1, pct=True), "not an overlapping-position portfolio return", C["yellow"]),
+        ui.tile("Longest losing streak", f"{s.get('max_consecutive_losses', '–')}", "consecutive closed trades"),
+    ], cols=8)
 
 
 _CAL_TEXT = {
@@ -45,8 +48,8 @@ def _calibration(cal: dict, min_score_used: float = 0) -> None:
     col = C.get(color, C["amber"]) if color != "mut" else None
     head = f"<b style='color:{col}'>{v}</b>" if col else f"<b>{v}</b>"
     rho = lambda x: "–" if x is None else f"{x:+.2f}"  # noqa: E731
-    ui.html_block(f"<div>{head} · {text}</div><div class='mut'>n={cal.get('n', 0)} simulated signals (before the max-open limit) in {cal.get('bins', 5)} equal-count bands · "
-                  f"Spearman score↔R {rho(cal.get('rho_trades'))} (needs ±{ui.fmt(cal.get('rho_crit'), 3)}) ·band order↔expectancy {rho(cal.get('rho_bands'))} · "
+    ui.html_block(f"<div>{head} · {text}</div><div class='mut'>n={cal.get('n', 0)} simulated signals across {cal.get('independent_symbols', 0)} independent symbols (before max-open limit) in {cal.get('bins', 5)} equal-count bands · "
+                  f"symbol-mean Spearman score↔R {rho(cal.get('rho_trades'))} (needs ±{ui.fmt(cal.get('rho_crit'), 3)}) · band order↔expectancy {rho(cal.get('rho_bands'))} · "
                   f"top − bottom band {ui.fmt(cal.get('spread_r'), 2, sign=True)}R</div>")
     if min_score_used:
         ui.html_block(f"<div class='mut'>Min score {min_score_used:g} is on, so only part of the score range is tested. "
@@ -58,7 +61,7 @@ def _calibration(cal: dict, min_score_used: float = 0) -> None:
     ui.table(tab, fmts={"expectancy_r": lambda v, r: ui.updown(v, 3, False), "ci_lo": lambda v, r: ui.updown(v, 2, False),
                         "ci_hi": lambda v, r: ui.updown(v, 2, False), "total_r": lambda v, r: ui.updown(v, 1, False)},
              numeric={"score_lo", "score_hi", "trades", "win_rate", "expectancy_r", "ci_lo", "ci_hi", "total_r"})
-    ui.html_block("<div class='mut'>ci_lo / ci_hi: 90% bootstrap interval of each band's expectancy. "
+    ui.html_block("<div class='mut'>ci_lo / ci_hi resample whole symbols, keeping repeat trades from one symbol together. "
                   "Bands whose intervals overlap heavily are not reliably different.</div>")
 
 
@@ -86,6 +89,7 @@ def _walk_forward(sid: str) -> None:
         ui.html_block(f"<div><b style='color:{C[col]}'>{w['verdict']}</b> · {text}</div>"
                       f"<div class='mut'>out-of-sample: {w.get('oos_trades', 0)} trades, "
                       f"{'–' if w.get('oos_exp_r') is None else format(w['oos_exp_r'], '+.2f') + 'R'} average · "
+                      f"90% symbol-cluster interval {ui.fmt(w.get('oos_ci90_cluster_lo'), 2)} to {ui.fmt(w.get('oos_ci90_cluster_hi'), 2)}R · "
                       f"positive test windows {ui.fmt(w.get('pos_windows'), 0, pct=True)} · stayed out of {w.get('stay_out', 0)} window(s)</div>")
         if not w["windows"].empty:
             ui.table(w["windows"], fmts={"train_exp_r": lambda v, r: ui.updown(v, 2, False), "test_exp_r": lambda v, r: ui.updown(v, 2, False)},
@@ -123,18 +127,42 @@ def _backtest() -> None:
                                   exit_mode="ladder" if trail == "ladder" else "v1", time_stop=int(tstop), r_target=float(rt),
                                   max_open=int(max_open), regime_gate=gate, min_score=float(min_score), slippage_mult=float(slip), cost_pct=float(cost) if cost > 0 else None)
             with st.spinner("Simulating…"), db.market(read_only=True) as con:
+                st.session_state["bt_params"] = p
+                st.session_state.pop("bt_holdout_result", None)
                 st.session_state["bt_result"] = backtest.run(con, p)
         res = st.session_state.get("bt_result")
         if not res:
             ui.html_block("<div class='mut'>Pick a screener and run. Signals come from stored screen_results (point-in-time, no look-ahead).</div>")
             return
-        ui.html_block(f"<div class='sd-warn'>Survivorship bias: delisted stocks are missing from free data, so results look slightly better "
-                      f"than reality. Signal history covers {res['range'][0]} → {res['range'][1]}. Size buckets (and their slippage) "
-                      f"are ranked by traded value on each signal date, not today's index membership.</div>")
+        ui.html_block(f"<div class='sd-warn'>Coverage limits: delisted symbols and point-in-time universe membership are unavailable, so survivorship bias remains. "
+                      f"Signal history covers {res['range'][0]} → {res['range'][1]}. Historical size groups are per-date turnover quantiles "
+                      f"(a liquidity proxy, not historical market capitalization); sector mapping uses current classifications.</div>")
         if not res["stats"]:
             ui.empty("No trades for these settings.")
             return
         _stats_tiles(res["stats"])
+        s = res["stats"]
+        if s.get("benchmark_return_pct") is not None:
+            ui.html_block(f"<div class='mut'>Daily marked strategy return {ui.fmt(s.get('portfolio_return_pct'), 2, pct=True)} vs "
+                          f"{ui.esc(s.get('benchmark_name'))} {ui.fmt(s.get('benchmark_return_pct'), 2, pct=True)} · "
+                          f"difference {ui.fmt(s.get('return_vs_benchmark_pp'), 2, sign=True)} percentage points. "
+                          "This is a simple same-period benchmark comparison, not risk-adjusted alpha.</div>")
+        if st.button("RUN LATEST 20% CHRONOLOGICAL HOLDOUT", key="bt_holdout", icon=":material/verified:",
+                     help="Evaluates your current fixed backtest settings on the latest fifth of stored signal dates."):
+            hp = st.session_state.get("bt_params")
+            if hp is not None:
+                with st.spinner("Testing the latest untouched-by-this-run date slice…"), db.market(read_only=True) as con:
+                    st.session_state["bt_holdout_result"] = backtest.holdout_test(con, hp)
+        holdout = st.session_state.get("bt_holdout_result")
+        if holdout:
+            hstats = holdout.get("stats", {})
+            stt = holdout.get("status", "INSUFFICIENT")
+            color = C["green"] if stt == "ROBUST" else C["red"] if stt == "NOT ROBUST" else C["grey"]
+            ui.html_block(f"<div class='sd-card' style='border-color:{color}66'><b style='color:{color}'>Holdout: {stt}</b> · "
+                          f"{holdout.get('start', '–')} → {holdout.get('end', '–')} · {hstats.get('trades', 0)} trades · "
+                          f"expectancy {ui.fmt(hstats.get('expectancy_r'), 3)}R · 90% symbol-cluster CI "
+                          f"{ui.fmt(hstats.get('expectancy_ci90_cluster_lo'), 2)} to {ui.fmt(hstats.get('expectancy_ci90_cluster_hi'), 2)}R. "
+                          "This is a chronological holdout slice, not an immutable study registration; repeated tuning against it can overfit it.</div>")
         c1, c2 = st.columns([1.6, 1])
         with c1:
             eq = res["equity"]

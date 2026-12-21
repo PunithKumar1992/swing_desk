@@ -243,7 +243,18 @@ def _search_whole_market(limit: int = 5, sector: str | None = None,
     dates = data.q("SELECT max(date) AS data_date FROM indicators")
     market_date = pd.to_datetime(dates.iloc[0]["data_date"]).date() if not dates.empty and pd.notna(dates.iloc[0]["data_date"]) else None
     market_data_age_days = (date.today() - market_date).days if market_date else None
-    market_data_recent = market_data_age_days is not None and 0 <= market_data_age_days <= 7
+    failed_target = data.q("""
+        WITH latest AS (
+            SELECT run_id FROM run_log
+            WHERE run_id LIKE 'update-%'
+            ORDER BY run_time DESC LIMIT 1
+        )
+        SELECT 1 AS stale FROM run_log l JOIN latest USING (run_id)
+        WHERE l.step = 'target' AND l.status = 'WARN'
+        LIMIT 1
+    """)
+    market_data_recent = (market_data_age_days is not None and 0 <= market_data_age_days <= 7
+                          and failed_target.empty)
     frame["Turnover Cr"] = pd.to_numeric(frame["Turnover Cr"], errors="coerce")
     frame["Rank"] = pd.to_numeric(frame["Rank"], errors="coerce")
     frame["Setups"] = pd.to_numeric(frame["Setups"], errors="coerce").fillna(0)
@@ -262,6 +273,22 @@ def _search_whole_market(limit: int = 5, sector: str | None = None,
     # ranked setup is not silently excluded from the final eligibility checks.
     selected = pd.concat([frame.head(25), frame[frame["Action"] == "Ready"]])
     selected = selected.drop_duplicates("Symbol").sort_values(["Rank", "RS"], ascending=False, na_position="last")
+    selected_symbols = selected["Symbol"].astype(str).str.upper().tolist()
+    tech_rows = data.q("""
+        SELECT a.symbol, a.date, a.c AS close, i.ema21, i.sma50, i.sma200, i.atr14, i.atr_pct,
+               i.rvol, i.ret_21, i.ret_63, i.ret_126, i.ext21, i.liquid, i.stage, r.rs_rating,
+               u.name, u.sector, u.cap_bucket, sd.quadrant, f.mcap AS market_cap_rupees,
+               f.updated_on AS fundamentals_date
+        FROM prices_adj a JOIN indicators i USING (symbol,date)
+        LEFT JOIN rs_daily r USING (symbol,date) LEFT JOIN universe u USING (symbol)
+        LEFT JOIN fundamentals f USING (symbol)
+        LEFT JOIN sector_daily sd ON sd.sector=u.sector AND sd.date=a.date
+        WHERE list_contains(?, a.symbol)
+        QUALIFY row_number() OVER (PARTITION BY a.symbol ORDER BY a.date DESC) = 1
+    """, selected_symbols)
+    tech_by_symbol = {str(r["symbol"]): r for r in tech_rows.to_dict("records")}
+    fundamental_rows = data.q("SELECT * FROM fundamentals WHERE list_contains(?, symbol)", selected_symbols)
+    fundamentals_by_symbol = {str(r["symbol"]): r for r in fundamental_rows.to_dict("records")}
     runs = analysis.runner.runs(1)
     scan_asof = pd.to_datetime(runs.iloc[0]["asof"]).date() if not runs.empty and pd.notna(runs.iloc[0].get("asof")) else None
     market = _market_status()
@@ -274,8 +301,17 @@ def _search_whole_market(limit: int = 5, sector: str | None = None,
     comparisons = []
     for _, row in selected.iterrows():
         symbol = str(row["Symbol"]).upper()
-        tech = _stock_evidence(symbol)
-        fund = _fundamental_analysis(symbol)
+        tech_row = tech_by_symbol.get(symbol)
+        if tech_row:
+            tech = {"data_date": tech_row.get("date"), "ema21": tech_row.get("ema21"), "sma50": tech_row.get("sma50"),
+                    "sma200": tech_row.get("sma200"),
+                    "above_ema21": bool(tech_row["close"] > tech_row["ema21"]) if pd.notna(tech_row.get("ema21")) else None,
+                    "above_sma50": bool(tech_row["close"] > tech_row["sma50"]) if pd.notna(tech_row.get("sma50")) else None,
+                    "above_sma200": bool(tech_row["close"] > tech_row["sma200"]) if pd.notna(tech_row.get("sma200")) else None,
+                    "relative_volume": tech_row.get("rvol"), "sector_rotation": tech_row.get("quadrant")}
+        else:
+            tech = {}
+        fund = _fundamental_analysis(symbol, _row=fundamentals_by_symbol.get(symbol), prefetched=True)
         metrics = fund.get("metrics") or {}
         debt_covered = metrics.get("debt_to_equity_ratio") is not None or metrics.get("total_debt_rupees") is not None
         liquid_covered = metrics.get("current_ratio") is not None
@@ -305,7 +341,9 @@ def _search_whole_market(limit: int = 5, sector: str | None = None,
         elif not market_gate_known:
             selection_reason = "Market gate/regime status is unavailable; eligibility cannot be confirmed."
         elif not market_data_recent:
-            selection_reason = f"Latest end-of-day data is {market_data_age_days} days old; refresh market data before selecting."
+            selection_reason = ("The latest scheduled update did not load its expected market session; refresh before selecting."
+                                if not failed_target.empty else
+                                f"Latest end-of-day data is {market_data_age_days} days old; refresh market data before selecting.")
         elif not date_aligned:
             selection_reason = f"Latest market data ({market_date}) and Scan Board setup data ({scan_asof}) are not aligned."
         elif row["Action"] != "Ready":
@@ -415,15 +453,16 @@ def _stock_evidence(symbol: str) -> dict:
     return _safe(out)
 
 
-def _fundamental_analysis(symbol: str) -> dict:
+def _fundamental_analysis(symbol: str, _row: dict | None = None, _quarterly: list | None = None,
+                          prefetched: bool = False) -> dict:
     symbol = symbol.strip().upper()
     if not re.fullmatch(r"[A-Z0-9&.-]{1,20}", symbol):
         return {"error": "Provide a valid NSE symbol."}
-    df = data.q("SELECT * FROM fundamentals WHERE symbol=?", symbol)
-    if df.empty:
+    df = data.q("SELECT * FROM fundamentals WHERE symbol=?", symbol) if _row is None and not prefetched else None
+    if _row is None and (prefetched or (df is not None and df.empty)):
         return {"symbol": symbol, "status": "No stored fundamentals for this symbol.",
                 "missing_metrics": ["valuation", "debt", "liquidity", "profitability", "growth"]}
-    row = df.iloc[0].to_dict()
+    row = _row if _row is not None else df.iloc[0].to_dict()
     updated = pd.to_datetime(row.get("updated_on"), errors="coerce")
     age_days = (pd.Timestamp(date.today()) - updated.normalize()).days if pd.notna(updated) else None
     metrics = {
@@ -440,13 +479,16 @@ def _fundamental_analysis(symbol: str) -> dict:
         "earnings_growth_yoy_pct": _fraction_pct(row.get("earnings_growth")),
         "free_cash_flow_rupees": row.get("free_cash_flow"), "total_revenue_rupees": row.get("total_revenue"),
     }
-    q = data.q("""SELECT quarter, sales_chg_pct, eps_chg_pct, sales, eps FROM quarterly_results
-                  WHERE symbol=? AND NOT is_annual ORDER BY quarter DESC LIMIT 4""", symbol)
-    quarterly = q.to_dict("records")
+    if _quarterly is None:
+        q = data.q("""SELECT quarter, sales_chg_pct, eps_chg_pct, sales, eps FROM quarterly_results
+                      WHERE symbol=? AND NOT is_annual ORDER BY quarter DESC LIMIT 4""", symbol)
+        quarterly = q.to_dict("records")
+    else:
+        quarterly = _quarterly
     missing = [k for k, v in metrics.items() if v is None or pd.isna(v)]
     source = row.get("fundamentals_source") or "Unknown / imported data"
     return _safe({"symbol": symbol, "asof_date": updated, "age_days": age_days, "source": source,
-                  "cache_policy": "Fundamentals refresh through the regular data update; source values may be stale or missing.",
+                  "cache_policy": "Fundamentals refresh through the regular data update; source values may be stale or missing. updated_on is retrieval/import date, not the underlying filing date.",
                   "metrics": metrics, "recent_quarterly_results": quarterly, "missing_metrics": missing,
                   "debt_note": "Debt-to-equity is returned using the source's documented percent scaling and as a normalized ratio. Missing values are unknown, not zero. Compare debt ratios within the same industry; no universal debt pass/fail cutoff is applied."})
 
