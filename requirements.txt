@@ -15,7 +15,3 @@ truststore>=0.9
 certifi
 pytest>=8
 upstox-python-sdk>=2.21
-smartapi-python>=1.5.5
-websocket-client>=1.8
-logzero>=1.7
-pyotp>=2.9
