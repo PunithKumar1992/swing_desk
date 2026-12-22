@@ -117,9 +117,9 @@ def session_resource():
 
 
 st.title("SwingDesk · Intraday")
-st.caption("Isolated live-market workspace · manual execution only")
+st.caption("Separate personal live-market workspace · manual execution only")
 st.info(
-    "This workspace does not open SwingDesk's market database. Live market data is private to your own Upstox account; "
+    "This standalone app does not use SwingDesk's database or code. Live market data is private to your own Upstox account; "
     "do not publish or share this app or its feed. No prices are fabricated when the feed is disconnected."
 )
 
