@@ -1,4 +1,4 @@
-"""IPO calendar and unofficial GMP from the IPO Guru API."""
+"""IPO calendar and unofficial GMP from IPO Guru and GMP Today."""
 from __future__ import annotations
 
 import os
@@ -12,7 +12,9 @@ import streamlit as st
 from ui import components as ui
 
 API_BASE = "https://www.ipoguru.in/api/v2"
-SOURCE_URL = "https://www.ipoguru.in/"
+GMP_URL = "https://gmptoday.in/api/gmp.json"
+IPO_SOURCE_URL = "https://www.ipoguru.in/"
+GMP_SOURCE_URL = "https://gmptoday.in/api/"
 
 
 def _api_key() -> str:
@@ -49,20 +51,18 @@ def _load_ipo_snapshot() -> tuple[list[dict], str]:
 
 @st.cache_data(ttl=86400, show_spinner=False, max_entries=2)
 def _load_gmp_snapshot() -> list[dict]:
-    """Fetch the dedicated collection endpoint; current API versions no longer guarantee GMP in /ipos."""
-    key = _api_key()
-    if not key:
-        raise RuntimeError("IPO Guru API key is not configured.")
-    response = requests.get(
-        f"{API_BASE}/gmp", headers={"X-API-KEY": key, "Accept": "application/json"}, timeout=(5, 25),
-    )
-    if response.status_code == 429:
-        raise RuntimeError("IPO Guru’s free limit is 1 request per minute. GMP will retry automatically shortly.")
+    """Fetch GMP Today's public, no-key JSON feed."""
+    response = requests.get(GMP_URL, headers={"Accept": "application/json"}, timeout=(5, 25))
     response.raise_for_status()
     payload = response.json()
-    if not isinstance(payload, dict) or payload.get("success") is False or not isinstance(payload.get("data"), list):
-        raise RuntimeError("IPO Guru returned an invalid GMP response.")
-    return [row for row in payload["data"] if isinstance(row, dict)]
+    if not isinstance(payload, dict):
+        raise RuntimeError("GMP Today returned an invalid JSON response.")
+    rows = payload.get("ipos") or payload.get("data") or []
+    if isinstance(rows, dict):
+        rows = list(rows.values())
+    if not isinstance(rows, list):
+        raise RuntimeError("GMP Today response did not include an IPO list.")
+    return [row for row in rows if isinstance(row, dict)]
 
 
 def _money(value) -> str:
@@ -82,12 +82,14 @@ def _date(value) -> str:
 
 
 def _gmp_fields(row: dict) -> tuple[str, str, str]:
-    gmp = row.get("gmp") if isinstance(row.get("gmp"), dict) else {}
-    price = gmp.get("price")
+    raw_gmp = row.get("gmp")
+    gmp = raw_gmp if isinstance(raw_gmp, dict) else {}
+    price = gmp.get("price") if gmp else raw_gmp
     if price in (None, ""):
         return "Not reported", "Not reported", ""
-    percent = gmp.get("percentage")
-    label = gmp.get("updated_at_label") or gmp.get("updated_at") or "Timestamp not supplied"
+    percent = gmp.get("percentage") or row.get("gmpPercent") or row.get("gmp_percent")
+    label = (gmp.get("updated_at_label") or gmp.get("updated_at") or row.get("gmpUpdatedAt")
+             or row.get("gmp_updated_at") or "Timestamp not supplied")
     return _money(price), (f"{percent}%" if percent not in (None, "") else "Not reported"), str(label)
 
 
@@ -120,7 +122,7 @@ def _table(rows: list[dict]) -> pd.DataFrame:
     return pd.DataFrame(data)
 
 
-@st.fragment(run_every="65s")
+@st.fragment(run_every="24h")
 def _render_snapshot() -> None:
     try:
         rows, fetched_at = _load_ipo_snapshot()
@@ -137,21 +139,28 @@ def _render_snapshot() -> None:
         return
     st.caption(f"Provider snapshot fetched {pd.to_datetime(fetched_at, utc=True).strftime('%d %b %Y, %H:%M UTC')} · {len(rows)} records")
 
-    # IPO Guru's free plan is limited to one request per minute. /ipos and /gmp
-    # are separate calls, so defer GMP on cold start and retry on the next fragment run.
-    can_request_gmp = (datetime.now(timezone.utc) - pd.to_datetime(fetched_at, utc=True).to_pydatetime()).total_seconds() >= 61
     gmp_error = ""
+    try:
+        gmp_rows = _load_gmp_snapshot()
+    except (requests.RequestException, RuntimeError, ValueError) as exc:
+        gmp_rows = []
+        gmp_error = f"Could not load GMP Today feed: {exc}"
     gmp_by_slug: dict[str, dict] = {}
     gmp_by_name: dict[str, dict] = {}
-    if can_request_gmp:
-        try:
-            gmp_rows = _load_gmp_snapshot()
-            gmp_by_slug = {str(item.get("slug")): item.get("gmp") or {} for item in gmp_rows if item.get("slug")}
-            gmp_by_name = {_normal_name(item.get("name")): item.get("gmp") or {} for item in gmp_rows if item.get("name")}
-        except (requests.RequestException, RuntimeError, ValueError) as exc:
-            gmp_error = str(exc)
-    else:
-        gmp_error = "GMP is queued to respect IPO Guru’s 1 request/minute free-plan limit; it will appear on the next refresh."
+    for item in gmp_rows:
+        raw_gmp = item.get("gmp")
+        nested_gmp = raw_gmp if isinstance(raw_gmp, dict) else {}
+        canonical = {
+            "price": nested_gmp.get("price") if nested_gmp else raw_gmp,
+            "percentage": nested_gmp.get("percentage") or item.get("gmpPercent") or item.get("gmp_percent"),
+            "updated_at_label": (nested_gmp.get("updated_at_label") or nested_gmp.get("updated_at")
+                                 or item.get("gmpUpdatedAt") or item.get("gmp_updated_at") or item.get("scrapedAt")),
+        }
+        if item.get("slug"):
+            gmp_by_slug[str(item["slug"])] = canonical
+        name = item.get("name") or item.get("company") or item.get("display_name")
+        if name:
+            gmp_by_name[_normal_name(name)] = canonical
     matched = 0
     with_gmp = 0
     for row in rows:
@@ -163,8 +172,8 @@ def _render_snapshot() -> None:
                 with_gmp += 1
     if gmp_error:
         st.caption(gmp_error)
-    elif can_request_gmp:
-        st.caption(f"GMP feed check: {len(gmp_rows)} provider records · {matched} matched to this calendar · {with_gmp} have a reported GMP value.")
+    else:
+        st.caption(f"GMP Today feed: {len(gmp_rows)} records · {matched} matched to this calendar · {with_gmp} have a reported GMP value.")
 
     statuses = ["Upcoming", "Open", "Closed", "Listed"]
     tabs = st.tabs(statuses)
@@ -209,14 +218,17 @@ def render() -> None:
         "GMP is unofficial, unverified and may be stale or unavailable. It is not an exchange price, listing forecast, "
         "or investment recommendation. Confirm issue terms and dates with NSE/BSE and the offer documents."
     )
-    st.markdown(f"**Data: [IPO Guru]({SOURCE_URL})** · Free API plan is limited to 10 requests/day and 1 request/minute; SwingDesk caches this page for 24 hours.")
+    st.markdown(
+        f"**IPO calendar: [IPO Guru]({IPO_SOURCE_URL}) · GMP: [GMP Today]({GMP_SOURCE_URL})** "
+        "· GMP feed is public and needs no API key; SwingDesk caches both sources for 24 hours."
+    )
 
     left, right = st.columns([1, 4])
-    if left.button("Refresh IPO data", type="secondary", help="Uses one provider request. Observe the provider's 1 request/minute and 10 requests/day limits."):
+    if left.button("Refresh IPO data", type="secondary", help="Fetches fresh IPO calendar and GMP snapshots from their respective providers."):
         _load_gmp_snapshot.clear()
         _load_ipo_snapshot.clear()
         st.rerun()
-    right.caption("The open page checks for GMP every 65 seconds and refreshes cached data daily. A daily refresh uses two provider requests, spaced to respect the free plan.")
+    right.caption("The open page refreshes both provider snapshots daily. GMP Today does not require an API key.")
     _render_snapshot()
 
     with ui.panel("How to read GMP", "UNOFFICIAL DATA"):
