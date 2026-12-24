@@ -46,6 +46,24 @@ def _load_ipo_snapshot() -> tuple[list[dict], str]:
     return clean, datetime.now(timezone.utc).isoformat()
 
 
+@st.cache_data(ttl=86400, show_spinner=False, max_entries=2)
+def _load_gmp_snapshot() -> list[dict]:
+    """Fetch the dedicated collection endpoint; current API versions no longer guarantee GMP in /ipos."""
+    key = _api_key()
+    if not key:
+        raise RuntimeError("IPO Guru API key is not configured.")
+    response = requests.get(
+        f"{API_BASE}/gmp", headers={"X-API-KEY": key, "Accept": "application/json"}, timeout=(5, 25),
+    )
+    if response.status_code == 429:
+        raise RuntimeError("IPO Guru’s free limit is 1 request per minute. GMP will retry automatically shortly.")
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or payload.get("success") is False or not isinstance(payload.get("data"), list):
+        raise RuntimeError("IPO Guru returned an invalid GMP response.")
+    return [row for row in payload["data"] if isinstance(row, dict)]
+
+
 def _money(value) -> str:
     if value in (None, ""):
         return "Not reported"
@@ -96,7 +114,7 @@ def _table(rows: list[dict]) -> pd.DataFrame:
     return pd.DataFrame(data)
 
 
-@st.fragment(run_every="24h")
+@st.fragment(run_every="65s")
 def _render_snapshot() -> None:
     try:
         rows, fetched_at = _load_ipo_snapshot()
@@ -112,6 +130,25 @@ def _render_snapshot() -> None:
         st.info("The provider returned no IPO records.")
         return
     st.caption(f"Provider snapshot fetched {pd.to_datetime(fetched_at, utc=True).strftime('%d %b %Y, %H:%M UTC')} · {len(rows)} records")
+
+    # IPO Guru's free plan is limited to one request per minute. /ipos and /gmp
+    # are separate calls, so defer GMP on cold start and retry on the next fragment run.
+    can_request_gmp = (datetime.now(timezone.utc) - pd.to_datetime(fetched_at, utc=True).to_pydatetime()).total_seconds() >= 61
+    gmp_error = ""
+    gmp_by_slug: dict[str, dict] = {}
+    if can_request_gmp:
+        try:
+            gmp_by_slug = {str(item.get("slug")): item.get("gmp") or {} for item in _load_gmp_snapshot() if item.get("slug")}
+        except (requests.RequestException, RuntimeError, ValueError) as exc:
+            gmp_error = str(exc)
+    else:
+        gmp_error = "GMP is queued to respect IPO Guru’s 1 request/minute free-plan limit; it will appear on the next refresh."
+    for row in rows:
+        extra_gmp = gmp_by_slug.get(str(row.get("slug")), {})
+        if extra_gmp:
+            row["gmp"] = extra_gmp
+    if gmp_error:
+        st.caption(gmp_error)
 
     statuses = ["Upcoming", "Open", "Closed", "Listed"]
     tabs = st.tabs(statuses)
@@ -160,9 +197,10 @@ def render() -> None:
 
     left, right = st.columns([1, 4])
     if left.button("Refresh IPO data", type="secondary", help="Uses one provider request. Observe the provider's 1 request/minute and 10 requests/day limits."):
+        _load_gmp_snapshot.clear()
         _load_ipo_snapshot.clear()
         st.rerun()
-    right.caption("The open page refreshes automatically every 24 hours. The server uses one cached provider request per refresh.")
+    right.caption("The open page checks for GMP every 65 seconds and refreshes cached data daily. A daily refresh uses two provider requests, spaced to respect the free plan.")
     _render_snapshot()
 
     with ui.panel("How to read GMP", "UNOFFICIAL DATA"):
