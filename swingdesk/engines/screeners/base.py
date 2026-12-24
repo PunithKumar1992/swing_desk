@@ -133,6 +133,7 @@ def add_features(P: pd.DataFrame) -> pd.DataFrame:
     P["days_since_ema21"] = _days_since(P["l"] <= P["ema21"], sym)
     P["gap_pct"] = (P["o"] / P["prev_c"] - 1) * 100
     P["h_prev"] = shift(P["h"], 1)
+    P["l_prev"] = shift(P["l"], 1)
     brk_piv = P["base_pivot"].where(P["brk_flag"] > 0)
     P["last_brk_pivot_prev"] = shift(brk_piv.groupby(sym, sort=False).ffill(limit=4), 1)
     # S14 breakout retest: pivot of the most recent volume breakout (kept for 16 bars), how long ago it was,

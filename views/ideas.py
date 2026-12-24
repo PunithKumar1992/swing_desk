@@ -18,11 +18,12 @@ from swingdesk.engines import backtest, risk, scoring
 from ui import charts, components as ui, data, shell
 from ui.theme import C, STATE_COLOR
 
-# setups that come with a clear buy point and stop (trend lists, overheat, shorts and counter-trend are left out)
+# Setups shown with a buy point and stop. Counter-trend mean reversion is separately release-gated below.
 SETUPS = {
     "S7": ("Breakout", "next_open"), "S5": ("Tight base (VCP)", "trigger"), "S6": ("Pocket pivot", "next_open"),
     "S12": ("Pullback to 20-day average", "trigger"), "S2": ("Recovery breakout", "next_open"),
     "S11": ("IPO base", "trigger"), "S13": ("Episodic pivot (gap-up)", "next_open"),
+    "S10": ("Mean-reversion bounce", "trigger"), "S20": ("Inside-bar continuation", "trigger"),
 }
 TRIGGERED = {"S7", "S6", "S2", "S13"}  # the signal itself is the buy trigger
 # Pullback tab: only a CONFIRMED retest (breakout -> pullback to the zone -> reversal candle). Entry is a buy-stop just above
@@ -33,7 +34,7 @@ PB_MAX_STOP_PCT = 8.0   # backtest: stops wider than 8% were the worst bucket fo
 # tight stops (<4%) were the worst bucket (-1.5R under 2%); a 2.5-3x ATR stop beat the old 1.5x stop by ~0.2R;
 # RS >= 85 beat RS 60-80; Pocket pivot / Episodic pivot lost the most.
 MIN_RS = 85
-EXPERIMENTAL_SETUPS = {"S6", "S13"}  # negative-edge in backtest: isolated into Paper-only expander
+EXPERIMENTAL_SETUPS = {"S6", "S10", "S13", "S20"}  # new/counter-trend ideas stay separated pending setup-specific evidence
 STOP_ATR = 2.5          # minimum stop distance in ATRs
 MIN_STOP_PCT = 4.0      # never closer than this: ordinary daily noise would stop it out
 MAX_STOP_PCT = 12.0
@@ -71,6 +72,10 @@ def _reason(sid: str, d: dict, r: pd.Series) -> str:
         "S11": f"A recent IPO resting {d.get('base_bars', 'some')} days under its post-listing high. Breakouts from a first base can run far.",
         "S13": f"Opened {d.get('gap_pct', 0):.1f}% higher on {rv} volume ({d.get('catalyst', 'news')}) — a strong surprise that "
                "big investors are reacting to.",
+        "S10": f"A sharp pullback ({abs(d.get('sig50', 0)):.1f} ATR below its 50-day average) produced a bullish, above-normal-volume reversal. "
+               "This is a counter-trend bounce idea; it still needs a break above the reversal candle and can fail.",
+        "S20": f"Today's candle stayed inside the prior day's range and contracted to {d.get('range_ratio', 0):.0%} of that range. "
+               "The stock remains in a strong trend; wait for price to clear the inside candle high.",
     }.get(sid, "Matches a rule-based setup.")
     return text
 
@@ -150,18 +155,21 @@ def _check_release_gate(r, day) -> tuple[str, str] | None:
     days_to = (len(pd.bdate_range(pd.Timestamp(day), pd.Timestamp(r.nxt))) - 1) if pd.notna(r.nxt) else None
     atr = float(r.atr14) if pd.notna(r.atr14) and r.atr14 else None
     ext = (float(r.c) - float(r.ema21)) / atr if pd.notna(r.ema21) and atr else None
+    meanrev = getattr(r, "screen_id", "") == "S10"
     return scoring.release_gate(
-        liquid=bool(r.liquid), rs_rating=r.rs_rating, stage=getattr(r, "stage", None),
+        liquid=bool(r.liquid), rs_rating=r.rs_rating,
+        # A mean-reversion setup may sit below its 50-day average, but must hold above the 200-day average.
+        stage=(2 if meanrev and float(r.c) >= float(r.sma200) else 4) if meanrev else getattr(r, "stage", None),
         quadrant=r.quadrant, ext_atr=ext, days_to_results=days_to,
         trap_flags=getattr(r, "trap_flags", None), pullback_grade=getattr(r, "pullback_grade", None),
-        min_rs=MIN_RS,
+        min_rs=max(float(config.get("screens.s10_min_rs", 40)), 55) if meanrev else MIN_RS,
     )
 
 
 def _build_breakout_with_gate(day, capital: float, risk_pct: float, mult: float) -> tuple[pd.DataFrame, dict, pd.DataFrame]:
     df = data.q("""
         SELECT s.screen_id, s.symbol, s.score, s.setup, s."pivot" AS piv, s.stop, s.details_json,
-               a.c, a.prev_c, i.atr14, i.ema21, i.rvol, i.sig50, i.stage, i.liquid, i.vol_sma20, i.turnover_sma20,
+               a.c, a.prev_c, i.atr14, i.ema21, i.sma200, i.rvol, i.sig50, i.stage, i.liquid, i.vol_sma20, i.turnover_sma20,
                r.rs_rating, u.name, u.sector, u.cap_bucket, u.is_fno, sd.quadrant,
                q.trap_flags, q.pullback_grade
         FROM screen_results s JOIN prices_adj a USING (symbol, date) JOIN indicators i USING (symbol, date)
@@ -185,7 +193,8 @@ def _build_breakout_with_gate(day, capital: float, risk_pct: float, mult: float)
         c, atr = float(r.c), float(r.atr14) if pd.notna(r.atr14) else float(r.c) * 0.03
         pivot = float(r.piv) if pd.notna(r.piv) else None
         # signal-day setups are triggered by today's close; base setups wait for the pivot to be crossed
-        ready = r.screen_id in TRIGGERED or pivot is None or c >= pivot * 0.995
+        needs_breakout = r.screen_id in {"S10", "S20"}
+        ready = r.screen_id in TRIGGERED or pivot is None or (not needs_breakout and c >= pivot * 0.995)
         if ready:
             if pivot and r.screen_id not in TRIGGERED and c > pivot * 1.05:
                 _record_block(skipped, blocked, r, setup_name, "already ran up", f"{(c / pivot - 1) * 100:+.1f}% above pivot")
@@ -636,9 +645,9 @@ def render() -> None:
         with st.spinner("Testing each setup on unseen forward windows…"):
             validation = _walk_forward_validation()
         st.session_state["ideas_walk_forward"] = {"stamp": wf_stamp, "results": validation}
-    st.caption("TRADE verdicts require positive historical evidence plus a robust walk-forward result. Until validation is run for the current data snapshot, setups remain PAPER. Ranking is a sorting aid, not a profit probability.")
+    st.caption("TRADE verdicts require positive historical evidence plus a robust walk-forward result. Mean-reversion and inside-bar ideas stay in the experimental section while their setup-specific evidence is insufficient. Ranking is a sorting aid, not a profit probability.")
 
-    pb_tab, bo_tab = st.tabs(["Pullback · confirmed retest", "Breakout"])
+    pb_tab, bo_tab = st.tabs(["Pullback · confirmed retest", "Breakout · reversal · inside bar"])
     with pb_tab:
         _render_list("pullback", day, state, mult, col, capital, risk_pct, max_n, only_ready, validation)
     with bo_tab:

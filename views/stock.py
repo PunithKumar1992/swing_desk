@@ -14,9 +14,10 @@ from ui import v2 as ui_v2
 from ui import charts, components as ui, data
 from ui.theme import C, HEAT_COLOR, QUAD_COLOR
 
-CATS = {"Swing": ["S1", "S2", "S3", "S5", "S6", "S7", "S10"], "EP": ["S13"], "20 EMA": ["S12"], "IPO": ["S11"], "Pullback": ["S14"]}
+CATS = {"Swing": ["S1", "S2", "S3", "S5", "S6", "S7", "S10", "S20"], "EP": ["S13"], "20 EMA": ["S12"], "IPO": ["S11"], "Pullback": ["S14"]}
 TAG = {"S1": "Swing", "S2": "Swing", "S3": "Swing", "S4": "Stage2", "S5": "VCP", "S6": "PPivot", "S7": "Brkout", "S8": "Ext",
-       "S9": "Short", "S10": "MeanRev", "S11": "IPO Base", "S12": "20 EMA Base", "S13": "EP", "S14": "Retest"}
+       "S9": "Short", "S10": "MeanRev", "S11": "IPO Base", "S12": "20 EMA Base", "S13": "EP", "S14": "Retest",
+       "S20": "Inside Bar"}
 PERIODS = {"3M": 63, "6M": 126, "1Y": 252, "2Y": 504}
 
 

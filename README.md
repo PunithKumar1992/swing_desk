@@ -60,7 +60,7 @@ Command line: `VERTEX` (open a stock; partial text lists matches) · `SCAN VCP` 
 | **1 Pulse** | Regime score 0–100 from 7 transparent components, state and risk multiplier, index A/D, % of stocks above 10/20/50/100 EMA, Nifty 500 with a regime colour strip, breadth history, follow-through day and breadth-thrust flags |
 | **2 Sectors** | Equal-weight sector indices (microcaps included), RRG rotation map with weekly trails, sector table (1D/1W/1M/3M, A/D, turnover x, delivery change, wake-ups, Sector Interest Score, SUDDEN flag), and a drill-down into each sector's stocks by RS |
 | **3 Radar** | Dormant-to-awake detector (normal and high-conviction), QUIET BUILD mode, BIG BUY / BIG SELL / RETAIL CHURN proxies, futures OI build-up, bulk/block deal flags, sector clusters, radar score |
-| **4 Screens** | S1–S13 screeners with an Exact or Improved mode (S1–S3), setup score, regime gate with override, filters, add to watchlist, CSV export, and hits over time |
+| **4 Screens** | S1–S20 screeners with an Exact or Improved mode (S1–S3), mean-reversion and inside-bar swing setups, setup score, regime gate with override, filters, add to watchlist, CSV export, and hits over time |
 | **5 Stock** | Three-pane workspace: scan list (Copy to TradingView), chart (EMA 10/21, SMA 50/200, extension cloud, pivot and stop, earnings, volume, RS line with new highs, delivery % and rvol, drawing tools), and key metrics (industry momentum, trend, RS, distance from 52-week high, swing character, ADR, setup block, valuation, earnings warning, quarterly or annual results, personal note) |
 | **6 Plan** | Watchlist tier board (auto-tiered each evening, with manual lock), position-size calculator tied to the regime, holdings with portfolio heat and sector concentration, extension flags, and tomorrow's Short Watchlist exported to CSV |
 | **7 Lab** | Backtester over stored signals (entry, trailing, time and R exits, costs, cap-bucket slippage, max open positions, regime gate), plus breakdowns, an equity curve and saved runs. Trade journal with R-multiples, MAE/MFE and analytics by setup, regime, sector, cap and weekday |
@@ -76,7 +76,7 @@ NSE API (FII/DII, event calendar)          yfinance (fast index history, sector 
 staging + quality checks (Part 3.8) ─► prices_raw ─► corporate-action factors (PREV_CLOSE method) ─► prices_adj
         │  swingdesk/engines
         ▼
-indicators ─► extension sigma ─► RS rating ─► stage ─► breadth ─► radar ─► sectors/RRG ─► regime ─► screeners S1–S13 ─► tiers
+indicators ─► extension sigma ─► RS rating ─► stage ─► breadth ─► radar ─► sectors/RRG ─► regime ─► screeners S1–S20 ─► tiers
         ▼
 data/swing.duckdb  (market + computed tables, written only by update/backfill)
 data/user.sqlite   (watchlist, trades, notes, backtests, written by the app)
