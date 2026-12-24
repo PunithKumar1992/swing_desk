@@ -1,61 +1,173 @@
-"""IPO issue and user-supplied GMP review workspace."""
+"""IPO calendar and unofficial GMP from the IPO Guru API."""
 from __future__ import annotations
 
-from datetime import datetime
+import os
+from datetime import datetime, timezone
 
 import pandas as pd
+import requests
 import streamlit as st
 
 from ui import components as ui
-from ui.theme import C
+
+API_BASE = "https://www.ipoguru.in/api/v2"
+SOURCE_URL = "https://www.ipoguru.in/"
+
+
+def _api_key() -> str:
+    """Read the provider key only on the server; never ask for it in page controls."""
+    try:
+        value = st.secrets.get("IPOGURU_API_KEY", "")
+    except Exception:  # no local secrets.toml
+        value = ""
+    return str(value or os.environ.get("IPOGURU_API_KEY", "")).strip()
+
+
+@st.cache_data(ttl=86400, show_spinner="Loading the IPO calendar and latest GMP…", max_entries=2)
+def _load_ipo_snapshot() -> tuple[list[dict], str]:
+    """One daily cached collection request; free plan permits only 10 requests/day."""
+    key = _api_key()
+    if not key:
+        raise RuntimeError("IPO Guru API key is not configured. Add IPOGURU_API_KEY to Streamlit Secrets.")
+    response = requests.get(
+        f"{API_BASE}/ipos", headers={"X-API-KEY": key, "Accept": "application/json"},
+        params={"months": 0}, timeout=(5, 25),
+    )
+    if response.status_code == 429:
+        raise RuntimeError("IPO Guru rate limit reached. The cached snapshot will remain available when the provider allows another request.")
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or payload.get("success") is False:
+        raise RuntimeError("IPO Guru returned an unsuccessful or invalid response.")
+    rows = payload.get("data")
+    if not isinstance(rows, list):
+        raise RuntimeError("IPO Guru response did not include an IPO list.")
+    clean = [row for row in rows if isinstance(row, dict)]
+    return clean, datetime.now(timezone.utc).isoformat()
+
+
+def _money(value) -> str:
+    if value in (None, ""):
+        return "Not reported"
+    try:
+        return f"₹{float(value):,.2f}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _date(value) -> str:
+    if not value:
+        return "Not announced"
+    parsed = pd.to_datetime(value, errors="coerce")
+    return "Not announced" if pd.isna(parsed) else parsed.strftime("%d %b %Y")
+
+
+def _gmp_fields(row: dict) -> tuple[str, str, str]:
+    gmp = row.get("gmp") if isinstance(row.get("gmp"), dict) else {}
+    price = gmp.get("price")
+    if price in (None, ""):
+        return "Not reported", "Not reported", ""
+    percent = gmp.get("percentage")
+    label = gmp.get("updated_at_label") or gmp.get("updated_at") or "Timestamp not supplied"
+    return _money(price), (f"{percent}%" if percent not in (None, "") else "Not reported"), str(label)
+
+
+def _table(rows: list[dict]) -> pd.DataFrame:
+    data = []
+    for row in rows:
+        gmp_value, gmp_pct, gmp_time = _gmp_fields(row)
+        data.append({
+            "IPO": row.get("display_name") or row.get("name") or "Unnamed IPO",
+            "Board": row.get("type") or "Not reported",
+            "Sector": row.get("sector") or "Not reported",
+            "Open date": _date(row.get("open_date")),
+            "Close date": _date(row.get("close_date")),
+            "Listing date": _date(row.get("listing_date")),
+            "Price band": row.get("price_band") or "Not announced",
+            "Issue size (₹ cr)": row.get("issue_size") or "Not reported",
+            "Lot size": row.get("lot_size") or "Not reported",
+            "Min investment": _money(row.get("min_investment")),
+            "Subscription (×)": row.get("subscription_total") or "Not reported",
+            "GMP (₹)": gmp_value,
+            "GMP (%)": gmp_pct,
+            "GMP updated": gmp_time or "Not reported",
+            "Status": row.get("status") or "Unknown",
+        })
+    return pd.DataFrame(data)
+
+
+@st.fragment(run_every="24h")
+def _render_snapshot() -> None:
+    try:
+        rows, fetched_at = _load_ipo_snapshot()
+    except requests.RequestException as exc:
+        st.error(f"Could not load IPO data from IPO Guru: {exc}")
+        st.caption("Check the API key, provider availability, and Streamlit Secrets. No IPO or GMP values are fabricated.")
+        return
+    except (RuntimeError, ValueError) as exc:
+        st.info(str(exc))
+        return
+
+    if not rows:
+        st.info("The provider returned no IPO records.")
+        return
+    st.caption(f"Provider snapshot fetched {pd.to_datetime(fetched_at, utc=True).strftime('%d %b %Y, %H:%M UTC')} · {len(rows)} records")
+
+    statuses = ["Upcoming", "Open", "Closed", "Listed"]
+    tabs = st.tabs(statuses)
+    for tab, status in zip(tabs, statuses):
+        with tab:
+            selected = [r for r in rows if
+                        (str(r.get("status", "")).casefold() == status.casefold()
+                         and (status != "Closed" or not r.get("is_listed")))
+                        or (status == "Listed" and r.get("is_listed") is True)]
+            if not selected:
+                ui.empty(f"No {status.lower()} IPO records in the current provider snapshot.")
+                continue
+            st.dataframe(_table(selected), hide_index=True, use_container_width=True)
+            names = {str(r.get("display_name") or r.get("name") or r.get("slug")): r for r in selected}
+            chosen = st.selectbox(f"View {status.lower()} IPO details", list(names), key=f"ipo_detail_{status}")
+            row = names[chosen]
+            gmp_value, gmp_pct, gmp_time = _gmp_fields(row)
+            a, b, c, d = st.columns(4)
+            a.metric("Issue price / band", row.get("price_band") or _money(row.get("issue_price")))
+            b.metric("Latest reported GMP", gmp_value)
+            c.metric("GMP percentage", gmp_pct)
+            d.metric("Subscription", f"{row['subscription_total']}×" if row.get("subscription_total") else "Not reported")
+            st.caption(f"GMP observation time: {gmp_time or 'Not reported'}")
+            details = {
+                "Company": row.get("name"), "Board": row.get("type"), "Sector": row.get("sector"),
+                "Industry": row.get("industry"), "Open date": _date(row.get("open_date")),
+                "Close date": _date(row.get("close_date")), "Allotment date": _date(row.get("allotment_date")),
+                "Listing date": _date(row.get("listing_date")), "Issue size (₹ crore)": row.get("issue_size"),
+                "Lot size (shares)": row.get("lot_size"), "Minimum investment": _money(row.get("min_investment")),
+                "Listing price (if listed)": _money(row.get("listing_price")),
+                "Listing gain (if listed)": (f"{row['listing_gain_percent']}%" if row.get("listing_gain_percent") is not None else "Not reported"),
+            }
+            st.dataframe(pd.DataFrame([{"Detail": k, "Value": v if v not in (None, "") else "Not reported"} for k, v in details.items()]),
+                         hide_index=True, use_container_width=True)
+            if row.get("web_url"):
+                st.markdown(f"[Open IPO Guru source page]({row['web_url']})")
 
 
 def render() -> None:
-    ui.page_header("Research", "IPO GMP Analysis", "Review IPO terms and record unofficial GMP observations with their source and timestamp.")
+    ui.page_header("Research", "IPO Calendar & GMP", "Review upcoming, open, closed and listed IPOs with the latest available GMP observation.")
     st.warning(
-        "GMP is unofficial, unverified and may not represent an executable price. It is not a forecast or recommendation. "
-        "Enter figures only when you have a source you are permitted to use. Subscription and issue details should be checked against the exchanges."
+        "GMP is unofficial, unverified and may be stale or unavailable. It is not an exchange price, listing forecast, "
+        "or investment recommendation. Confirm issue terms and dates with NSE/BSE and the offer documents."
     )
-    with st.form("ipo_gmp_entry", clear_on_submit=False):
-        a, b, c = st.columns(3)
-        name = a.text_input("IPO / company")
-        symbol = b.text_input("Symbol (optional)")
-        issue_price = c.number_input("Issue price (₹)", min_value=0.0, step=1.0)
-        d, e, f = st.columns(3)
-        gmp = d.number_input("Observed GMP (₹)", step=1.0, help="Unofficial user-entered observation; not fetched or verified by SwingDesk.")
-        subscription = e.number_input("Total subscription (×, optional)", min_value=0.0, step=0.1)
-        source = f.text_input("GMP source / URL")
-        observed_at = st.text_input("Observed at (local time)", value=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"))
-        submitted = st.form_submit_button("Add IPO snapshot", type="primary")
-    if submitted:
-        if not name.strip() or issue_price <= 0 or not source.strip():
-            st.error("Enter the IPO name, a positive issue price, and the GMP source.")
-        else:
-            rows = st.session_state.get("ipo_gmp_rows", [])
-            rows.insert(0, {"IPO": name.strip(), "Symbol": symbol.strip(), "Issue price ₹": issue_price,
-                            "Observed GMP ₹": gmp, "Implied listing ₹": issue_price + gmp,
-                            "Implied premium %": gmp / issue_price * 100,
-                            "Subscription ×": subscription or None, "Source": source.strip(), "Observed at": observed_at.strip()})
-            st.session_state.ipo_gmp_rows = rows[:100]
-    rows = st.session_state.get("ipo_gmp_rows", [])
-    if rows:
-        df = pd.DataFrame(rows)
-        with ui.panel("Recorded IPO observations", f"{len(df)} snapshots · session only"):
-            st.dataframe(df, hide_index=True, use_container_width=True,
-                         column_config={"Issue price ₹": st.column_config.NumberColumn(format="₹ %.2f"),
-                                        "Observed GMP ₹": st.column_config.NumberColumn(format="₹ %.2f"),
-                                        "Implied listing ₹": st.column_config.NumberColumn(format="₹ %.2f"),
-                                        "Implied premium %": st.column_config.NumberColumn(format="%.1f%%"),
-                                        "Subscription ×": st.column_config.NumberColumn(format="%.1fx")})
-            st.download_button("Export snapshots CSV", df.to_csv(index=False), "ipo_gmp_snapshots.csv", "text/csv")
-            if st.button("Clear IPO snapshots", key="ipo_gmp_clear"):
-                st.session_state.pop("ipo_gmp_rows", None)
-                st.rerun()
-    else:
-        ui.empty("No IPO snapshots recorded in this session yet.")
-    with ui.panel("How to read this", "GMP IS NOT OFFICIAL"):
+    st.markdown(f"**Data: [IPO Guru]({SOURCE_URL})** · Free API plan is limited to 10 requests/day and 1 request/minute; SwingDesk caches this page for 24 hours.")
+
+    left, right = st.columns([1, 4])
+    if left.button("Refresh IPO data", type="secondary", help="Uses one provider request. Observe the provider's 1 request/minute and 10 requests/day limits."):
+        _load_ipo_snapshot.clear()
+        st.rerun()
+    right.caption("The open page refreshes automatically every 24 hours. The server uses one cached provider request per refresh.")
+    _render_snapshot()
+
+    with ui.panel("How to read GMP", "UNOFFICIAL DATA"):
         st.markdown(
-            "- **Implied listing price** = issue price + the GMP you entered. It is a simple arithmetic estimate, not a predicted listing price.\n"
-            "- Record the source and observation time each time; GMP can change quickly and sources can disagree.\n"
-            "- This first version does not fetch IPO calendars, subscription updates, or GMP automatically."
+            "- GMP comes from an unofficial grey market and may be missing, delayed, or different across sources.\n"
+            "- Any provider estimate of listing price is arithmetic only; SwingDesk does not treat it as a forecast.\n"
+            "- IPO details and exchange status should be verified against the latest NSE/BSE notices and offer documents."
         )
