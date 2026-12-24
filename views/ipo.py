@@ -62,7 +62,8 @@ def _load_gmp_snapshot() -> list[dict]:
         rows = list(rows.values())
     if not isinstance(rows, list):
         raise RuntimeError("GMP Today response did not include an IPO list.")
-    return [row for row in rows if isinstance(row, dict)]
+    updated_at = payload.get("updated_at") or payload.get("generated_at") or ""
+    return [{**row, "_feed_updated_at": updated_at} for row in rows if isinstance(row, dict)]
 
 
 def _money(value) -> str:
@@ -84,12 +85,14 @@ def _date(value) -> str:
 def _gmp_fields(row: dict) -> tuple[str, str, str]:
     raw_gmp = row.get("gmp")
     gmp = raw_gmp if isinstance(raw_gmp, dict) else {}
-    price = gmp.get("price") if gmp else raw_gmp
+    price = (gmp.get("price") if gmp else
+             row.get("gmp_median") if row.get("gmp_median") is not None else raw_gmp)
     if price in (None, ""):
         return "Not reported", "Not reported", ""
-    percent = gmp.get("percentage") or row.get("gmpPercent") or row.get("gmp_percent")
+    percent = (gmp.get("percentage") or row.get("est_listing_gain_pct")
+               or row.get("gmpPercent") or row.get("gmp_percent"))
     label = (gmp.get("updated_at_label") or gmp.get("updated_at") or row.get("gmpUpdatedAt")
-             or row.get("gmp_updated_at") or "Timestamp not supplied")
+             or row.get("gmp_updated_at") or row.get("_feed_updated_at") or "Timestamp not supplied")
     return _money(price), (f"{percent}%" if percent not in (None, "") else "Not reported"), str(label)
 
 
@@ -151,10 +154,13 @@ def _render_snapshot() -> None:
         raw_gmp = item.get("gmp")
         nested_gmp = raw_gmp if isinstance(raw_gmp, dict) else {}
         canonical = {
-            "price": nested_gmp.get("price") if nested_gmp else raw_gmp,
-            "percentage": nested_gmp.get("percentage") or item.get("gmpPercent") or item.get("gmp_percent"),
+            "price": (nested_gmp.get("price") if nested_gmp else
+                      item.get("gmp_median") if item.get("gmp_median") is not None else raw_gmp),
+            "percentage": (nested_gmp.get("percentage") or item.get("est_listing_gain_pct")
+                           or item.get("gmpPercent") or item.get("gmp_percent")),
             "updated_at_label": (nested_gmp.get("updated_at_label") or nested_gmp.get("updated_at")
-                                 or item.get("gmpUpdatedAt") or item.get("gmp_updated_at") or item.get("scrapedAt")),
+                                 or item.get("gmpUpdatedAt") or item.get("gmp_updated_at") or item.get("scrapedAt")
+                                 or item.get("_feed_updated_at")),
         }
         if item.get("slug"):
             gmp_by_slug[str(item["slug"])] = canonical
@@ -222,6 +228,7 @@ def render() -> None:
         f"**IPO calendar: [IPO Guru]({IPO_SOURCE_URL}) · GMP: [GMP Today]({GMP_SOURCE_URL})** "
         "· GMP feed is public and needs no API key; SwingDesk caches both sources for 24 hours."
     )
+    st.caption("GMP Today’s public JSON is a sample of its three strongest live IPO signals, not a complete GMP list; other IPOs may show as unavailable.")
 
     left, right = st.columns([1, 4])
     if left.button("Refresh IPO data", type="secondary", help="Fetches fresh IPO calendar and GMP snapshots from their respective providers."):
