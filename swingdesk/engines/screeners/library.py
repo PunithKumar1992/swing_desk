@@ -1,4 +1,4 @@
-"""Vectorised screeners S1-S4, S6-S10, S12, S13 (Part 6). Each takes the feature panel rows for the
+"""Vectorised screeners S1-S4, S6-S10, S12, S13, S20 (Part 6). Each takes the feature panel rows for the
 target dates and returns hits in the standard shape (see base.emit)."""
 from __future__ import annotations
 
@@ -155,6 +155,30 @@ def s10_mean_reversion(D: pd.DataFrame, dates) -> pd.DataFrame:
     m = (D["sig50"] <= S("s10_max_sig50")) & loc & (D["rs_rating"] >= S("s10_min_rs")) & rev & common_ok(D)
     return emit(D, m, "MEAN REV (counter-trend)", pivot=D["h"], stop=D["l"], pq=clip01(-D["sig50"] / 4),
                 vq=clip01(D["rvol"] / 3), details={"sig50": D["sig50"], "size": "half risk"})
+
+
+def s20_inside_bar(D: pd.DataFrame, dates) -> pd.DataFrame:
+    """Bullish inside-day continuation in a liquid Stage 2 leader.
+
+    Entry is a buy-stop above the inside candle high; the initial structural stop is below its low.
+    Previous-bar comparisons are grouped by symbol, so no cross-symbol or future data is used.
+    """
+    prev_low = D["l_prev"]
+    parent_range = (D["h_prev"] - prev_low).replace(0, np.nan)
+    inside_range = D["h"] - D["l"]
+    range_ratio = inside_range / parent_range
+    inside = (D["h"] < D["h_prev"]) & (D["l"] > prev_low)
+    trend = (D["c"] > D["sma50"]) & (D["sma50"] > D["sma200"]) & (D["sma200"] > D["sma200_lag"])
+    m = (inside & trend & (range_ratio <= S("s20_max_range_ratio"))
+         & (D["rs_rating"] >= S("s20_min_rs")) & (D["c"] >= D["ema21"]) & common_ok(D))
+    close_in_range = D["cpos"].fillna(0.5)
+    return emit(D, m, "INSIDE BAR CONTINUATION", pivot=D["h"], stop=D["l"] - 0.25 * D["atr14"],
+                pq=clip01(1 - range_ratio) * 0.7 + close_in_range * 0.3,
+                vq=clip01(1.25 - D["rvol"].fillna(1)),
+                details={"inside_range_pct": inside_range / D["c"] * 100,
+                         "parent_range_pct": parent_range / D["c"] * 100,
+                         "range_ratio": range_ratio, "rvol": D["rvol"],
+                         "parent_high": D["h_prev"], "parent_low": prev_low})
 
 
 def s12_ema20_base(D: pd.DataFrame, dates) -> pd.DataFrame:

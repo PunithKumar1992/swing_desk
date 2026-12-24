@@ -202,6 +202,8 @@ screens:
   s10_max_sig50: -2
   s10_min_rs: 40
   s10_min_rvol: 1.2
+  s20_min_rs: 75
+  s20_max_range_ratio: 0.85
   s11_max_listing_days: 252
   s11_min_days: 5
   s11_base_bars: [5, 40]

@@ -1,4 +1,4 @@
-"""Screener registry (S1-S19) and the runner that writes screen_results."""
+"""Screener registry (S1-S20) and the runner that writes screen_results."""
 from __future__ import annotations
 
 import json
@@ -38,6 +38,8 @@ SCREENS: list[Screen] = [
     Screen("S17", "Tight Setup", "TIGHT", LONG, "breakout", MT.produced_by_v2, "Focus-list stocks with a valid tight day"),
     Screen("S18", "Reclaim & Retest", "RECLAIM", LONG, "pullback", MT.produced_by_v2, "SMA20 reclaim or pivot retest"),
     Screen("S19", "Weak-Market Reversal", "REVERSAL", LONG, "breakout", MT.produced_by_v2, "1-month high + strong 3 months in a weak market"),
+    Screen("S20", "Inside-Bar Continuation", "INSIDE", LONG, "breakout", L.s20_inside_bar,
+           "Bullish inside candle in a liquid Stage 2 leader; wait for a break above its high"),
 ]
 V2_ENGINE_SCREENS = ("S17", "S18", "S19")
 BY_ID = {s.id: s for s in SCREENS}

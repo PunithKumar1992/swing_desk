@@ -123,8 +123,8 @@ TOOLS = [
      "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 20}}, "additionalProperties": False}}},
     {"type": "function", "function": {"name": "get_interest_radar", "description": "Read latest SwingDesk radar signals such as unusual activity, quiet builds, and large trades; signals are leads for review, not buy recommendations.",
      "parameters": {"type": "object", "properties": {"signal_type": {"type": "string", "enum": ["AWAKE HC", "AWAKE", "QUIET BUILD", "BIG BUY", "BIG SELL"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 20}}, "additionalProperties": False}}},
-    {"type": "function", "function": {"name": "get_screener_results", "description": "Read latest stored results from SwingDesk's rule-based screeners, optionally for one screen ID (S1-S19). These are scan matches, not trade instructions.",
-     "parameters": {"type": "object", "properties": {"screen_id": {"type": "string", "pattern": "^S([1-9]|1[0-9])$"}, "limit": {"type": "integer", "minimum": 1, "maximum": 30}}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "get_screener_results", "description": "Read latest stored results from SwingDesk's rule-based screeners, optionally for one screen ID (S1-S20). These are scan matches, not trade instructions.",
+     "parameters": {"type": "object", "properties": {"screen_id": {"type": "string", "pattern": "^S([1-9]|1[0-9]|20)$"}, "limit": {"type": "integer", "minimum": 1, "maximum": 30}}, "additionalProperties": False}}},
     {"type": "function", "function": {"name": "get_upcoming_earnings", "description": "Read stored upcoming earnings events for NSE symbols. Dates and coverage depend on the upstream data feed.",
      "parameters": {"type": "object", "properties": {"symbol": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 30}}, "additionalProperties": False}}},
     {"type": "function", "function": {"name": "get_app_help", "description": "Explain SwingDesk pages, commands, terminology, and which Copilot tools can help with a task.",
@@ -708,7 +708,7 @@ def _screener_results(screen_id: str | None = None, limit: int = 15) -> dict:
     from swingdesk.engines.screeners import BY_ID
     limit = max(1, min(int(limit), 30))
     if screen_id and screen_id not in BY_ID:
-        return {"error": "Unknown screen ID. Use one of the app's configured S1-S19 screens."}
+        return {"error": "Unknown screen ID. Use one of the app's configured S1-S20 screens."}
     day = data.q("SELECT max(date) AS d FROM screen_results")["d"].iloc[0]
     if pd.isna(day):
         return {"status": "unavailable", "reason": "No screener results are loaded."}

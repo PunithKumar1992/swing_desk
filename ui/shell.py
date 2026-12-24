@@ -25,7 +25,7 @@ KEYS_HELP = [("1 – 8", "Pulse, Sectors, Radar, Screens, Stock, Plan, Lab, Data
              ("W", "Add / remove the open stock from the watchlist"), ("N", "Jump into the personal note box"),
              ("T", "Open the trade planner for the open stock"), ("E", "Export the current table (CSV)"),
              ("?", "Show this key list"), ("Esc", "Leave a box")]
-CMD_HELP = [("VERTEX", "Open a stock (partial text lists matches)"), ("SCAN VCP · SCAN IPO · SCAN EP", "Open a scan on Screens"),
+CMD_HELP = [("VERTEX", "Open a stock (partial text lists matches)"), ("SCAN VCP · SCAN IPO · SCAN EP · SCAN INSIDE", "Open a scan on Screens"),
             ("SEC DEFENCE", "Sector drill-down"), ("CMP VERTEX NIFTY500", "Compare chart, normalised to 100"),
             ("FIND text", "Search personal notes"), ("FOCUS · ENTRY · GATE · GYM · BRIEF", "V2 pages"), ("PULS SECT RDAR SCRN STCK PLAN LABX DATA", "Function codes"),
             ("HELP", "Key list")]
@@ -274,7 +274,7 @@ def _progress() -> tuple[str, float | None]:
 STEPS = [("bhavcopy", "Daily price files"), ("indices", "Index history"), ("fno", "F&O open interest"),
          ("adjustments", "Split & bonus adjustment"), ("universe", "Sectors & cap buckets"), ("indicators", "Indicators"),
          ("extension", "Stretch calibration"), ("rs", "RS ratings"), ("stage", "Trend stages"), ("breadth", "Market breadth"),
-         ("interest", "Interest radar"), ("sectors", "Sector rotation"), ("regime", "Market regime"), ("screeners", "Screeners S1–S19")]
+         ("interest", "Interest radar"), ("sectors", "Sector rotation"), ("regime", "Market regime"), ("screeners", "Screeners S1–S20")]
 
 
 # daily update (last_task.log): the pipeline's steps grouped into the stages a user cares about
