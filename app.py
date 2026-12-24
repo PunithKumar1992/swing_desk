@@ -8,7 +8,7 @@ st.set_page_config(page_title="SwingDesk", page_icon=":material/candlestick_char
 
 from swingdesk.core import cloud_sync, db, user_sync  # noqa: E402
 from ui import shell, theme  # noqa: E402
-from views import analysis, briefing, copilot, dashboard, data_page, entry, focus, gym, ideas, lab, plan, pulse, radar, scanboard, screens, sectors, stock, ai_research  # noqa: E402
+from views import analysis, briefing, copilot, dashboard, data_page, entry, focus, gym, ideas, ipo, lab, plan, pulse, radar, scanboard, screens, sectors, stock, ai_research  # noqa: E402
 
 theme.inject()
 cloud_sync.check_password()
@@ -40,6 +40,7 @@ PAGES = {
     "lab": st.Page(lab.render, title="Backtest & Journal", icon=":material/science:", url_path="lab"),
     "data": st.Page(data_page.render, title="Data & Settings", icon=":material/settings:", url_path="data"),
     "ideas": st.Page(ideas.render, title="Trade Ideas", icon=":material/lightbulb:", url_path="ideas"),
+    "ipo": st.Page(ipo.render, title="IPO GMP Analysis", icon=":material/finance:", url_path="ipo"),
     "briefing": st.Page(briefing.render, title="Morning Briefing", icon=":material/wb_sunny:", url_path="briefing"),
     "focus": st.Page(focus.render, title="Focus List", icon=":material/center_focus_strong:", url_path="focus"),
     "entry": st.Page(entry.render, title="Entry Tickets", icon=":material/confirmation_number:", url_path="entry"),
@@ -53,7 +54,7 @@ simple = shell.simple_mode()
 menu_box = st.sidebar.container() if simple else None  # filled after st.navigation so page links resolve
 shell.sidebar()
 nav = st.navigation({
-    "Start here": [PAGES["ideas"], PAGES["briefing"]],
+    "Start here": [PAGES["ideas"], PAGES["ipo"], PAGES["briefing"]],
     "Market": [PAGES["dashboard"], PAGES["pulse"], PAGES["sectors"], PAGES["radar"]],
     "Research": [PAGES["scanboard"], PAGES["analysis"], PAGES["ai_research"], PAGES["copilot"]],
     "Trade": [PAGES["focus"], PAGES["entry"], PAGES["screens"], PAGES["stock"], PAGES["plan"]],
