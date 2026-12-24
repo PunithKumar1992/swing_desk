@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -90,6 +91,11 @@ def _gmp_fields(row: dict) -> tuple[str, str, str]:
     return _money(price), (f"{percent}%" if percent not in (None, "") else "Not reported"), str(label)
 
 
+def _normal_name(value) -> str:
+    name = re.sub(r"\b(limited|ltd|private|pvt|company|co)\b", " ", str(value or "").casefold())
+    return re.sub(r"[^a-z0-9]+", "", name)
+
+
 def _table(rows: list[dict]) -> pd.DataFrame:
     data = []
     for row in rows:
@@ -136,19 +142,29 @@ def _render_snapshot() -> None:
     can_request_gmp = (datetime.now(timezone.utc) - pd.to_datetime(fetched_at, utc=True).to_pydatetime()).total_seconds() >= 61
     gmp_error = ""
     gmp_by_slug: dict[str, dict] = {}
+    gmp_by_name: dict[str, dict] = {}
     if can_request_gmp:
         try:
-            gmp_by_slug = {str(item.get("slug")): item.get("gmp") or {} for item in _load_gmp_snapshot() if item.get("slug")}
+            gmp_rows = _load_gmp_snapshot()
+            gmp_by_slug = {str(item.get("slug")): item.get("gmp") or {} for item in gmp_rows if item.get("slug")}
+            gmp_by_name = {_normal_name(item.get("name")): item.get("gmp") or {} for item in gmp_rows if item.get("name")}
         except (requests.RequestException, RuntimeError, ValueError) as exc:
             gmp_error = str(exc)
     else:
         gmp_error = "GMP is queued to respect IPO Guru’s 1 request/minute free-plan limit; it will appear on the next refresh."
+    matched = 0
+    with_gmp = 0
     for row in rows:
-        extra_gmp = gmp_by_slug.get(str(row.get("slug")), {})
+        extra_gmp = gmp_by_slug.get(str(row.get("slug"))) or gmp_by_name.get(_normal_name(row.get("display_name") or row.get("name")), {})
         if extra_gmp:
             row["gmp"] = extra_gmp
+            matched += 1
+            if extra_gmp.get("price") not in (None, ""):
+                with_gmp += 1
     if gmp_error:
         st.caption(gmp_error)
+    elif can_request_gmp:
+        st.caption(f"GMP feed check: {len(gmp_rows)} provider records · {matched} matched to this calendar · {with_gmp} have a reported GMP value.")
 
     statuses = ["Upcoming", "Open", "Closed", "Listed"]
     tabs = st.tabs(statuses)
